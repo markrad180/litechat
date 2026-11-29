@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { PendingAttachment } from '$lib/types';
+	import type { PendingAttachment } from '#lib/types.js';
 
 	let {
 		onsubmit,

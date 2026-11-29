@@ -10,8 +10,8 @@ import {
 	trimHistory,
 	toWire
 } from './agent.js';
-import type { Message, ToolCall } from '$lib/types.js';
-import { loadConfig } from '$lib/config.js';
+import type { Message, ToolCall } from '#lib/types.js';
+import { loadConfig } from '#lib/config.js';
 
 // loadConfig returns the app config; the active server is what runAgent talks to.
 function cfg(srv: Record<string, unknown> = {}) {
@@ -20,15 +20,15 @@ function cfg(srv: Record<string, unknown> = {}) {
 		activeServerId: 's1'
 	};
 }
-vi.mock('$lib/config', () => ({
+vi.mock('#lib/config', () => ({
 	loadConfig: vi.fn(() => cfg()),
 	// the real helper is a pure find; the mock re-implements it over the mock cfg
 	activeServer: (c: { servers: { id: string }[]; activeServerId: string | null }) =>
 		c.servers.find((s) => s.id === c.activeServerId) ?? null
 }));
-// agent.ts imports workingContext from $lib/models (this mock previously pointed at
-// $lib/config, so the tests silently ran against the real 160K default)
-vi.mock('$lib/models.js', () => ({ workingContext: () => 142400 }));
+// agent.ts imports workingContext from #lib/models (this mock previously pointed at
+// #lib/config, so the tests silently ran against the real 160K default)
+vi.mock('#lib/models.js', () => ({ workingContext: () => 142400 }));
 
 // SSE response body for one upstream stream: a tool-call round or a plain answer.
 function sseResponse(sse: string) {

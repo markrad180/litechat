@@ -1,12 +1,12 @@
 import { json } from '@sveltejs/kit';
-import { loadConfig } from '$lib/config.js';
-import { parseModels } from '$lib/models.js';
-import { probeAllVision } from '$lib/probe.js';
+import { loadConfig } from '#lib/config.js';
+import { parseModels } from '#lib/models.js';
 
-// Pure test + probe, no persistence: fetch /models (the "validate a successful
-// response" step) and force-reprobe vision for every model — cache or no cache.
-// The caller (the Servers flow) persists via PUT /api/config. Body:
-// { baseUrl, apiKey?, serverId? } — key: explicit → stored key of serverId → none.
+// Pure test, no probing: fetch /models (the "validate a successful response" step)
+// and read each model's vision from provider metadata. No completion calls — vision
+// for unlabeled models stays unknown (optimistic send, learned from turn outcomes),
+// so adding a large model list costs nothing. The caller (the Servers flow)
+// persists via PUT /api/config. Body: { baseUrl, apiKey?, serverId? }.
 export async function POST({ request }: { request: Request }) {
 	const body = (await request.json().catch(() => ({}))) as { baseUrl?: string; apiKey?: string; serverId?: string };
 	if (typeof body.baseUrl !== 'string' || !body.baseUrl.trim())
@@ -14,7 +14,7 @@ export async function POST({ request }: { request: Request }) {
 	const stored = body.serverId ? loadConfig().servers.find((s) => s.id === body.serverId) : undefined;
 	const apiKey = (typeof body.apiKey === 'string' && body.apiKey) || stored?.apiKey || '';
 	const base = body.baseUrl.replace(/\/+$/, '');
-	let parsed: { ids: string[]; context: Record<string, number> };
+	let parsed: { ids: string[]; context: Record<string, number>; vision: Record<string, boolean> };
 	try {
 		const res = await fetch(`${base}/models`, {
 			headers: apiKey ? { authorization: `Bearer ${apiKey}` } : {},
@@ -25,6 +25,5 @@ export async function POST({ request }: { request: Request }) {
 	} catch (e) {
 		return json({ error: e instanceof Error ? e.message : String(e) }, { status: 502 });
 	}
-	const vision = await probeAllVision(base, apiKey, parsed.ids);
-	return json({ models: parsed.ids, modelContext: parsed.context, vision });
+	return json({ models: parsed.ids, modelContext: parsed.context, vision: parsed.vision });
 }

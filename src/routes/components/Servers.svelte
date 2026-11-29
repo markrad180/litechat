@@ -1,6 +1,6 @@
 <script lang="ts">
-	import { api } from '$lib/api.js';
-	import type { AppConfig, ServerConfig } from '$lib/types.js';
+	import { api } from '#lib/api.js';
+	import type { AppConfig, ServerConfig } from '#lib/types.js';
 
 	let {
 		config,
@@ -24,14 +24,14 @@
 
 	type ValidateResult = { models: string[]; modelContext?: Record<string, number>; vision?: Record<string, boolean> };
 
-	// Add form — validates (upstream /models + vision probes) before the server
+	// Add form — validates (upstream /models metadata) before the server
 	// exists; a failed validate persists nothing, the form just stays open.
 	let name = $state('');
 	let baseUrl = $state('');
 	let apiKey = $state('');
 	// Re-arm gate: after a validate (Test or Add) the buttons stay disabled until
-	// the baseUrl/apiKey text changes — re-probing an unchanged config is pure
-	// probe burn (one vision call per model on the server).
+	// the baseUrl/apiKey text changes — re-validating an unchanged config is pure
+	// round-trip burn.
 	let validatedKey = $state('');
 	const canValidate = $derived(!!baseUrl.trim() && validatedKey !== `${baseUrl.trim()}\u0000${apiKey}`);
 	let busy = $state(false);
@@ -73,8 +73,8 @@
 		}
 	}
 
-	// Per-tile refresh: force re-probe (the stale-state fix) and overwrite the
-	// record's models/modelContext/vision from the live server.
+	// Per-tile refresh: force a re-fetch of /models (the stale-state fix) and
+	// overwrite the record's models/modelContext/vision from the live server.
 	let refreshing = $state<string | null>(null);
 	let tileError = $state<Record<string, string>>({});
 	let pendingDelete = $state<string | null>(null);
@@ -84,23 +84,17 @@
 	// required mode (first run, nothing to show).
 	let adding = $state(false);
 
-	function visionCount(s: ServerConfig) {
-		return Object.values(s.vision ?? {}).filter(Boolean).length;
-	}
-
-	function visionCountOf(v: ValidateResult) {
-		return Object.values(v.vision ?? {}).filter(Boolean).length;
-	}
-
 	async function add() {
 		if (!baseUrl.trim() || busy) return;
 		busy = true;
 		formError = '';
 		try {
-			const v = await api<ValidateResult>('/api/servers/validate', {
+			// A fresh Test result already holds this config's /models data (the
+			// $effect clears it on any field edit) — reuse it, no second round-trip.
+			const v = testResult ?? (await api<ValidateResult>('/api/servers/validate', {
 				method: 'POST',
 				body: JSON.stringify({ baseUrl: baseUrl.trim(), apiKey })
-			});
+			}));
 			const server: ServerConfig = {
 				id: crypto.randomUUID(),
 				name: name.trim() || hostOf(baseUrl.trim()) || 'Server',
@@ -140,7 +134,11 @@
 			});
 			onchange({
 				...config,
-				servers: config.servers.map((x) => (x.id === s.id ? { ...x, models: v.models, modelContext: v.modelContext, vision: v.vision } : x))
+				// Merge vision (existing entries win) so observed outcomes — real turns that
+				// accepted or rejected images — survive a refresh, and a metadata `false`
+				// (local frameworks often misreport modalities) can't undo a proven `true`.
+				// Metadata fills the gaps only.
+				servers: config.servers.map((x) => (x.id === s.id ? { ...x, models: v.models, modelContext: v.modelContext, vision: { ...(v.vision ?? {}), ...(x.vision ?? {}) } } : x))
 			});
 		} catch (e) {
 			// the record stays as-is; the tile shows the reason
@@ -223,7 +221,6 @@
 					<div class="test-result">
 						<span class="test-line">
 							{testResult.models.length} model{testResult.models.length === 1 ? '' : 's'}
-							{#if visionCountOf(testResult)} · {visionCountOf(testResult)} of {testResult.models.length} accept images{/if}
 						</span>
 						{#if testResult.models.length}
 							<div class="test-chips">
@@ -247,7 +244,7 @@
 					<button class="btn-ghost" disabled={!canValidate || testing || busy} onclick={testConfig}>
 						{testing ? 'Testing…' : 'Test'}
 					</button>
-					<button class="btn-primary" disabled={!canValidate || busy} onclick={add}>
+					<button class="btn-primary" disabled={(!canValidate && !testResult) || busy} onclick={add}>
 						{busy ? 'Validating…' : 'Add'}
 					</button>
 				</div>
@@ -271,7 +268,6 @@
 						<span class="tile-url">{s.baseUrl}</span>
 						<span class="tile-sub">
 							{s.models.length} model{s.models.length === 1 ? '' : 's'}
-							{#if visionCount(s)} · {visionCount(s)} with vision{/if}
 						</span>
 						{#if tileError[s.id]}
 							<p class="onboard-error tile-error">{tileError[s.id]}</p>

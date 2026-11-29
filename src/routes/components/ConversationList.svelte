@@ -1,6 +1,6 @@
 <script lang="ts">
-	import type { ConversationMeta } from '$lib/types.js';
-	import { fullDate, timeAgo } from '$lib/time.js';
+	import type { ConversationMeta } from '#lib/types.js';
+	import { fullDate, timeAgo } from '#lib/time.js';
 
 	let {
 		conversations,

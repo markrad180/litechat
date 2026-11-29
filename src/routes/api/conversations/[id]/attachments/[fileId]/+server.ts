@@ -12,6 +12,13 @@ async function find(params: { id: string; fileId: string }) {
 	}
 }
 
+function contentDisposition(name: string) {
+	// RFC 6266: the plain filename must be latin1-safe, so strip anything that
+	// isn't; filename* carries the full name for browsers that honor it.
+	const fallback = name.replace(/[^\x20-\x7e]/g, '').replace(/"/g, '');
+	return `inline; filename="${fallback}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+}
+
 export async function GET({ params }: { params: { id: string; fileId: string } }) {
 	const hit = await find(params);
 	if (!hit) return json({ error: 'Attachment not found' }, { status: 404 });
@@ -20,7 +27,7 @@ export async function GET({ params }: { params: { id: string; fileId: string } }
 	return new Response(Buffer.from(bytes), {
 		headers: {
 			'content-type': hit.meta.mime,
-			'content-disposition': `inline; filename="${hit.meta.name.replace(/"/g, '')}"`,
+			'content-disposition': contentDisposition(hit.meta.name),
 			'cache-control': 'no-cache'
 		}
 	});

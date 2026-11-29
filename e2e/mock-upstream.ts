@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { saveConfig } from '../src/lib/config.js'; // relative + .js: Playwright's loader ignores the package import map
 
 // A tiny mock model server for E2E. Exposes:
 //  - GET  /v1/models           → one model id
@@ -11,12 +12,16 @@ import path from 'node:path';
 const PORT = 9977;
 const HOST = '127.0.0.1';
 const CONFIG_PATH = path.join(process.cwd(), 'data', 'e2e-config.json');
+// saveConfig splits the vision/reasoning capability maps into this sidecar —
+// a stale one from an interrupted run would override CONFIG_PATH's seeds.
+const CACHE_PATH = CONFIG_PATH.replace(/\.json$/, '.model-cache.json');
 // The suite's own conversation store (LITECHAT_DATA_DIR, set in playwright.config) —
 // separate from the user's chats, and wiped per run so stale entries can never
 // leak into the sidebar and skew the tests' title assertions.
 const CONV_DIR = path.join(process.cwd(), 'data', 'e2e-conversations');
 // Flag file: while it exists, the mock 400s any payload carrying an image — the
-// upstream "turned vision off" case. Specs toggle it to exercise the re-probe.
+// upstream "turned vision off" case. Specs toggle it to exercise the evidence
+// path: optimistic send → 4xx → vision=false recorded.
 export const VISION_OFF_FLAG = path.join(process.cwd(), 'data', 'e2e-vision-off');
 
 // Streaming /v1/chat/completions request bodies, in order — assertions on what
@@ -28,29 +33,29 @@ export async function startMock(): Promise<void> {
 	// A run interrupted mid vision-off test leaves the flag behind; a stale flag
 	// 400s every image turn in the next run, so clear it on setup, not just teardown.
 	rmSync(VISION_OFF_FLAG, { force: true });
+	rmSync(CACHE_PATH, { force: true });
 	rmSync(CONV_DIR, { recursive: true, force: true });
 	mkdirSync(CONV_DIR, { recursive: true });
-	writeFileSync(
-		CONFIG_PATH,
-		JSON.stringify(
-			{
-				servers: [
-					{
-						id: 'e2e',
-						name: 'e2e',
-						baseUrl: `http://${HOST}:${PORT}/v1`,
-						apiKey: 'test',
-						models: ['mock-1'],
-						vision: { 'mock-1': true }
-					}
-				],
-				activeServerId: 'e2e',
-				theme: 'light',
-				contextReserve: 0.11
-			},
-			null,
-			'\t'
-		)
+	// Seed through the real persistence layer: the model-cache split makes the
+	// capability sidecar the source of truth for models/vision, so a raw
+	// main-config write alone would leave the picker empty.
+	saveConfig(
+		{
+			servers: [
+				{
+					id: 'e2e',
+					name: 'e2e',
+					baseUrl: `http://${HOST}:${PORT}/v1`,
+					apiKey: 'test',
+					models: ['mock-1'],
+					vision: { 'mock-1': true }
+				}
+			],
+			activeServerId: 'e2e',
+			theme: 'light',
+			contextReserve: 0.11
+		},
+		CONFIG_PATH
 	);
 
 	const server = http.createServer((req, res) => {
@@ -146,6 +151,7 @@ export async function stopMock(): Promise<void> {
 	}
 	rmSync(CONV_DIR, { recursive: true, force: true });
 	rmSync(CONFIG_PATH, { force: true });
+	rmSync(CACHE_PATH, { force: true });
 	rmSync(VISION_OFF_FLAG, { force: true });
 }
 

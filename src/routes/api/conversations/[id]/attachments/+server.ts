@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { getConversation, updateConversation } from '../../../../../server/conversations.js';
 import { extract } from '../../../../../server/extract.js';
 import { saveAttachment, LIMITS } from '../../../../../server/attachments.js';
-import type { AttachmentMeta } from '$lib/types';
+import type { AttachmentMeta } from '#lib/types.js';
 
 const MB = 1024 * 1024;
 const mb = (n: number) => `${Math.round(n / MB)} MB`;

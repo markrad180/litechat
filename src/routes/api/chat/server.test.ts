@@ -2,8 +2,9 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { POST } from './+server.js';
+import { loadConfig, saveConfig } from '#lib/config.js';
 
-// Per-suite scratch config, set before this file's $lib/config import: sibling
+// Per-suite scratch config, set before this file's #lib/config import: sibling
 // suites sharing one file would delete each other's config mid-test.
 vi.hoisted(() => {
 	process.env.LITECHAT_CONFIG = `${process.cwd()}/data/test-config-chat.json`;
@@ -58,13 +59,16 @@ async function readAll(res: Response): Promise<string> {
 	return out;
 }
 
-function writeCfg(extra: Record<string, unknown> = {}) {
-	writeFileSync(
-		configPath,
-		JSON.stringify({
-			servers: [{ id: 's1', name: 'test', baseUrl: 'http://test/v1', apiKey: '', models: [], ...extra }],
+// Persist through saveConfig so vision lands in (and reloads from) the
+// model-cache split exactly as in production — a raw main-config write would
+// leave a stale cache file to override the seed when loadConfig merges.
+function writeCfg(vision?: Record<string, boolean>) {
+	saveConfig(
+		{
+			servers: [{ id: 's1', name: 'test', baseUrl: 'http://test/v1', apiKey: '', models: [], ...(vision ? { vision } : {}) }],
 			activeServerId: 's1'
-		})
+		},
+		configPath
 	);
 }
 
@@ -74,6 +78,7 @@ beforeAll(() => {
 });
 afterAll(() => {
 	rmSync(configPath, { force: true });
+	rmSync(configPath.replace(/\.json$/, '.model-cache.json'), { force: true });
 	// Only this suite's fixtures — the dir is shared with the user's real chats.
 	rmSync(convPath, { force: true });
 	rmSync(path.join(process.cwd(), 'data', 'conversations', 'chat-test'), { recursive: true, force: true }); // attachment bytes
@@ -135,7 +140,7 @@ describe('POST /api/chat (SSE)', () => {
 		expect(userMsgs.at(-1)?.attachmentIds).toEqual(['B']); // only the new one
 	});
 
-	it('invalidates the cached vision result when an image turn 4xxs upstream', async () => {
+	it('records vision=false when an image turn 4xxs upstream', async () => {
 		fixtureConversation();
 		// a real attachment file so the turn actually carries an image upstream
 		const imgPath = path.join(process.cwd(), 'data', 'conversations', 'chat-test', 'attachments', 'img1.png');
@@ -144,14 +149,23 @@ describe('POST /api/chat (SSE)', () => {
 		const conv = JSON.parse(readFileSync(convPath, 'utf8')) as { attachments?: unknown[] };
 		conv.attachments = [{ id: 'img1', name: 'img1.png', size: 3, mime: 'image/png', isImage: true, state: 'ready', createdAt: 1 }];
 		writeFileSync(convPath, JSON.stringify(conv));
-		writeCfg({ vision: { m1: true } });
+		writeCfg({ m1: true }); // even a recorded `true` is overturned by real evidence
 		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('no images here', { status: 400 })));
 		const res = await POST({ request: chatRequest() });
 		const body = await readAll(res);
 		expect(body).toContain('may not support images');
-		const cfg = JSON.parse(readFileSync(configPath, 'utf8')) as {
-			servers: { vision?: Record<string, boolean> }[];
-		};
-		expect(cfg.servers[0].vision?.m1).toBeUndefined(); // deleted, so the next selection re-probes
+		expect(loadConfig().servers[0].vision).toEqual({ m1: false });
+	});
+
+	it('records vision=true after a successful image turn', async () => {
+		fixtureConversation();
+		const conv = JSON.parse(readFileSync(convPath, 'utf8')) as { attachments?: unknown[] };
+		// bytes still on disk from the 4xx test's attachment
+		conv.attachments = [{ id: 'img1', name: 'img1.png', size: 3, mime: 'image/png', isImage: true, state: 'ready', createdAt: 1 }];
+		writeFileSync(convPath, JSON.stringify(conv));
+		writeCfg(); // vision unknown → optimistic: the image ships and succeeds
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(sseResponse(ANSWER_SSE)));
+		await readAll(await POST({ request: chatRequest() }));
+		expect(loadConfig().servers[0].vision).toEqual({ m1: true });
 	});
 });

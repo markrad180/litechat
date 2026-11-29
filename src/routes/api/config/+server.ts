@@ -1,6 +1,6 @@
 import { json } from '@sveltejs/kit';
-import { loadConfig, saveConfig } from '$lib/config';
-import type { AppConfig, ServerConfig } from '$lib/types';
+import { loadConfig, saveConfig } from '#lib/config.js';
+import type { AppConfig, ServerConfig } from '#lib/types.js';
 
 // Keys never cross the wire: GET strips them (the key is absent from the JSON),
 // PUT inherits the stored key by server id, so the stripped round-trip can't

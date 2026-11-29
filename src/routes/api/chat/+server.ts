@@ -1,8 +1,8 @@
 import { runAgent, type AttachmentInput } from '../../../server/agent.js';
 import { getConversation, updateConversation } from '../../../server/conversations.js';
 import { readAttachmentBytes, readAttachmentText } from '../../../server/attachments.js';
-import { activeServer, loadConfig, saveConfig } from '$lib/config.js';
-import type { Message, ReasoningLevel } from '$lib/types';
+import { activeServer, loadConfig, saveConfig } from '#lib/config.js';
+import type { Message, ReasoningLevel } from '#lib/types.js';
 
 interface ChatRequest {
 	conversationId?: string;
@@ -98,9 +98,29 @@ export async function POST({ request }: { request: Request }) {
 					signal: ac.signal,
 					emit
 				});
+				// A completed image turn is evidence: mark the model vision-true, no probe
+				// needed. ponytail: a server that 200s while silently dropping images gets
+				// marked true — the next turn just ships the image optimistically anyway.
+				if (attachments.some((a) => a.isImage)) {
+					try {
+						const cfg = loadConfig();
+						const srv = activeServer(cfg);
+						if (srv && srv.vision?.[agentOpts.model] !== true) {
+							srv.vision = { ...srv.vision, [agentOpts.model]: true };
+							saveConfig(cfg);
+						}
+					} catch {
+						// a config write failure never masks the turn
+					}
+				}
 				if (conversationId && appended.length) {
 					const conv = await getConversation(conversationId);
-					await updateConversation(conversationId, { messages: [...conv.messages, ...appended] });
+					// Stamp the model that generated this turn — the note on a later
+					// model switch quotes it, not the picker's current selection.
+					await updateConversation(
+						conversationId,
+						{ messages: [...conv.messages, ...appended], lastModel: agentOpts.model }
+					);
 				}
 				if (!ac.signal.aborted) emit('done', {});
 			} catch (e) {
@@ -108,14 +128,16 @@ export async function POST({ request }: { request: Request }) {
 				// A non-vision model rejects image content with a 4xx — name it, don't dump the server's raw error.
 				if (attachments.some((a) => a.isImage) && /HTTP 4\d\d/.test(message)) {
 					message = `This model may not support images. Server said: ${message}`;
-					// Evidence invalidation: a real image turn just 4xx'd, so the probe's
-					// cached claim is suspect. Delete (not write false — the 4xx may be an
-					// oversized image) so the next model selection re-probes.
+					// Evidence: a real image turn just 4xx'd — record it, so the next
+					// attach refuses up front instead of re-sending doomed images.
+					// ponytail: an oversized image also 4xxs → a wrong `false`; clear it by
+					// editing data/config.model-cache.json or re-adding the server. Add a
+					// per-model reset in the Servers panel if this ever bites.
 					try {
 						const cfg = loadConfig();
 						const srv = activeServer(cfg);
-						if (srv && srv.vision && agentOpts.model in srv.vision) {
-							delete srv.vision[agentOpts.model];
+						if (srv) {
+							srv.vision = { ...srv.vision, [agentOpts.model]: false };
 							saveConfig(cfg);
 						}
 					} catch {

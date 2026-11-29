@@ -1,7 +1,7 @@
-import { activeServer, loadConfig } from '$lib/config';
-import { workingContext } from '$lib/models.js';
-import { executeTool, toolSchemas } from '$lib/tools';
-import type { ContentBlock, Message, ReasoningLevel, ServerConfig, ToolCall } from '$lib/types';
+import { activeServer, loadConfig } from '#lib/config.js';
+import { workingContext } from '#lib/models.js';
+import { executeTool, toolSchemas } from '#lib/tools/index.js';
+import type { ContentBlock, Message, ReasoningLevel, ServerConfig, ToolCall } from '#lib/types.js';
 
 // What the chat route hands runAgent for each conversation attachment.
 export interface AttachmentInput {
@@ -84,7 +84,7 @@ type WireMessage = Omit<Message, 'tool_calls'> & { tool_calls?: WireToolCall[] }
 
 export function toWire(messages: Message[]): WireMessage[] {
 	return messages.map((m): WireMessage => {
-		const { reasoning, reasoningLevel, stats, attachmentIds, ...rest } = m; // display-only, stays off the wire
+		const { reasoning, reasoningLevel, stats, attachmentIds, tool_calls, ...rest } = m; // display-only, stays off the wire
 		if (m.tool_calls) {
 			return {
 				...rest,
@@ -95,7 +95,7 @@ export function toWire(messages: Message[]): WireMessage[] {
 				}))
 			};
 		}
-		return rest as WireMessage;
+		return rest;
 	});
 }
 
@@ -284,8 +284,9 @@ export async function runAgent(opts: {
 		// can evict them with old turns, each image ships once, and the history prefix stays
 		// byte-stable for prompt caching. Dedup in message order also covers legacy
 		// conversations stamped with all ids on every message.
-		// ponytail: config `vision` map (tiny-image probe) is the gate — a confirmed
-		// non-vision model gets text-only; unprobed models are optimistic.
+		// The `vision` map (/models metadata + observed turn outcomes — never a
+		// probe) is the gate: models known to reject images get text-only;
+		// unknown models are optimistic.
 		if (endpoint.vision?.[opts.model] !== false) {
 			const byId = new Map(opts.attachments.filter((a) => a.isImage && a.dataUri).map((a) => [a.id, a]));
 			const seen = new Set<string>();

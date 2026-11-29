@@ -2,6 +2,20 @@
 
 All notable changes to LiteChat are documented here.
 
+## [0.4.1] - 2026-11-28
+
+### Changed
+
+- Vision is no longer probed and costs no tokens. The Vision pill lights from the server's `/models` metadata or from the first image turn that succeeds, and unknown models are sent images optimistically. When a model's upstream rejects an image request, the model is remembered as text-only: later image attaches are refused up front with a clear hint (documents are unaffected). Reasoning-effort discovery is unchanged.
+- Capability data (model list, context window, vision, reasoning) moved to its own `data/config.model-cache.json`, keeping `config.json` to servers and settings; an app upgrade wipes a stale cache on its own.
+- The Servers panel no longer counts models with vision — the composer's pill and the attach-time refusal carry the signal.
+- Text attachment cap raised from 150k characters to 2M (~2,000 pages).
+
+### Fixed
+
+- Changing a conversation's model alone no longer re-sorts the sidebar.
+- Attachment downloads carry their filename per RFC 6266, so non-ASCII names survive the download.
+
 ## [0.4.0] - 2026-10-01
 
 ### Added

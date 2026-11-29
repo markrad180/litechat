@@ -1,7 +1,7 @@
 import type { PageLoad } from './$types';
-import type { AppConfig } from '$lib/types.js';
-import { setTheme } from '$lib/theme.svelte.js';
-import { setAccent } from '$lib/accent.svelte.js';
+import type { AppConfig } from '#lib/types.js';
+import { setTheme } from '#lib/theme.svelte.js';
+import { setAccent } from '#lib/accent.svelte.js';
 
 export const ssr = false;
 

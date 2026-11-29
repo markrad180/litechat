@@ -11,9 +11,9 @@
 	import ModelPicker from './components/ModelPicker.svelte';
 	import ReasoningPicker from './components/ReasoningPicker.svelte';
 	import { page } from '$app/state';
-	import { api } from '$lib/api.js';
-	import { getTheme, setTheme } from '$lib/theme.svelte.js';
-	import { workingContext } from '$lib/models.js';
+	import { api } from '#lib/api.js';
+	import { getTheme, setTheme } from '#lib/theme.svelte.js';
+	import { workingContext } from '#lib/models.js';
 	import type {
 		AttachmentMeta,
 		AppConfig,
@@ -23,7 +23,7 @@
 		ReasoningLevel,
 		Message as ChatMessage,
 		ServerConfig
-	} from '$lib/types.js';
+	} from '#lib/types.js';
 
 	interface LiveTool {
 		id: string;
@@ -37,7 +37,7 @@
 	// the client never runs a divergent copy.
 	let config = $state<AppConfig | null>(page.data.config ?? null);
 	// The active server is what the app talks to; capability records live on it.
-	// (client-side find: $lib/config pulls in node:fs, so it can't be imported here)
+	// (client-side find: #lib/config pulls in node:fs, so it can't be imported here)
 	const activeSrv = $derived.by(() => {
 		const c = config; // const so the narrowing survives the find callback
 		return c ? c.servers.find((s) => s.id === c.activeServerId) ?? null : null;
@@ -52,7 +52,7 @@
 	let streaming = $state(false);
 	let aborter: AbortController | null = null; // in-flight turn; stop() aborts it
 	let sentText = $state(''); // the user's just-sent message, shown before the server round-trip
-	let trimmedNote = $state(''); // transient note (context-trim events, orphaned-chat model swap); cleared on the next send
+	let trimmedNote = $state(''); // transient note (context-trim events, model swaps: orphaned-chat or mid-conversation); cleared on the next send
 	let liveText = $state('');
 	let liveReasoning = $state('');
 	let liveTools = $state<LiveTool[]>([]);
@@ -151,10 +151,10 @@
 	});
 	let lightbox = $state<{ url: string; name: string } | null>(null);
 
-	// A confirmed no-vision model can't use staged images: demote ready image chips
-	// (attached before a model switch, or while the probe was still pending) and
-	// drop their bytes, so the server never ships them into a turn. Docs stay
-	// attached — only isImage chips are touched.
+	// A no-vision model (metadata-declared, or one whose image turn was rejected)
+	// can't use staged images: demote ready image chips (attached before a model
+	// switch, or before a rejection landed) and drop their bytes, so the server
+	// never ships them into a turn. Docs stay attached — only isImage chips are touched.
 	$effect(() => {
 		if (activeSrv?.vision?.[model] !== false) return;
 		const stale = pending.filter((p) => p.status === 'ready' && p.isImage && p.meta);
@@ -210,15 +210,16 @@
 			if (!active) return;
 		}
 		const convId = active.id;
-		// Confirmed non-vision model: images are rejected outright — banner says
-		// why, nothing is staged (docs in the same batch still upload fine).
-		const visionOff = activeSrv?.vision?.[model] === false;
+		// Optimistic image gate: attach is always allowed unless the vision map
+		// (/models metadata + observed turn outcomes — never a probe) has marked
+		// this model `false`. A rejected send records the `false`, a successful
+		// image turn records `true`. Docs are never gated — only image files.
 		for (const file of files) {
-			const key = crypto.randomUUID();
-			if (file.type.startsWith('image/') && visionOff) {
-				error = `Model “${model}” doesn’t support images — images can’t be attached`;
+			if (file.type.startsWith('image/') && activeSrv?.vision?.[model] === false) {
+				error = `Model “${model}” rejected images before — remove the image or pick another model`;
 				continue;
 			}
+			const key = crypto.randomUUID();
 			pending = [...pending, { key, name: file.name, size: file.size, status: 'uploading', isImage: true }];
 			try {
 				let toSend = file;
@@ -316,7 +317,14 @@
 			// follow-ups work, and say so. Stateless — if the model reappears on
 			// the list, the original comes back on the next open.
 			model = seedModel(activeSrv);
-			trimmedNote = `This chat used ${active.model}, which isn't on the current server — switched to ${model || 'no model'}.`;
+			// Quote the model that generated the last turn, not the picker's
+			// selection — a switch that never generated anything isn't "used".
+			// "isn't on the current server" always refers to the picker's
+			// selection (that's why this branch fired).
+			trimmedNote =
+				active.lastModel && active.lastModel !== active.model
+					? `This chat's last turn used ${active.lastModel} — ${active.model} isn't on the current server, switched to ${model || 'no model'}.`
+					: `This chat used ${active.model}, which isn't on the current server — switched to ${model || 'no model'}.`;
 			void probeModel(model);
 		}
 	}
@@ -396,7 +404,16 @@
 
 	function chooseModel(m: string) {
 		model = m;
-		if (active) void updateConversation({ model: m });
+		// Mid-conversation model swap: if the generated history came from a
+		// different model, say so (mirrors the orphaned-chat note in
+		// openConversation). Quotes lastModel — the model that actually produced
+		// the last turn — not the picker's previous selection. Fresh chats and
+		// un-stamped old chats stay silent.
+		if (active && active.messages.length && active.lastModel && active.lastModel !== m)
+			trimmedNote = `This chat used ${active.lastModel} — switched to ${m}.`;
+		// touch: false — a model pick is housekeeping, not activity: the
+		// conversation keeps its last-activity time and sidebar position.
+		if (active) void updateConversation({ model: m, touch: false });
 		void probeModel(m);
 		// Remember the pick per server so a refresh doesn't bounce the pill back to
 		// models[0] (and re-probe a model that's already known).
@@ -407,32 +424,26 @@
 			}).catch(() => {});
 	}
 
-	// Capability probe (vision + accepted reasoning efforts): fire-and-forget for a model
-	// with no conclusive entry. On success the result is merged into the active
-	// server's record — the image attach gate and the reasoning picker react to it.
-	// Best-effort: failures just re-probe next selection.
+	// Reasoning-effort discovery: fire-and-forget for a model with no recorded
+	// set; on success the result is merged into the active server's record and
+	// the reasoning picker reacts. Best-effort: failures just re-probe next
+	// selection. (Vision is never probed — its map comes from metadata and turns.)
 	async function probeModel(m: string) {
 		const srvId = activeSrv?.id;
 		if (!m || !srvId) return;
 		const rec = () => config?.servers.find((s) => s.id === srvId);
-		const known = (r: Record<string, unknown> | undefined) => !!r && m in r;
-		if (known(rec()?.vision) && known(rec()?.reasoning)) return;
+		const reasoning = rec()?.reasoning;
+		if (reasoning && m in reasoning) return;
 		try {
 			const res = await fetch('/api/models/probe', { method: 'POST', body: JSON.stringify({ model: m }) });
 			if (!res.ok) return;
-			const data = (await res.json()) as { vision?: boolean | null; reasoning?: ReasoningLevel[] | null };
+			const data = (await res.json()) as { reasoning?: ReasoningLevel[] | null };
 			if (!config) return;
 			config = {
 				...config,
 				servers: config.servers.map((s) =>
 					s.id === srvId
-						? {
-								...s,
-								...(data.vision === true || data.vision === false
-									? { vision: { ...s.vision, [m]: data.vision } }
-									: {}),
-								...(data.reasoning ? { reasoning: { ...s.reasoning, [m]: data.reasoning } } : {})
-							}
+						? { ...s, ...(data.reasoning ? { reasoning: { ...s.reasoning, [m]: data.reasoning } } : {}) }
 						: s
 				)
 			};
@@ -456,6 +467,7 @@
 		const ac = new AbortController();
 		aborter = ac;
 		try {
+			const hadImages = hasImage;
 			const res = await fetch('/api/chat', {
 				method: 'POST',
 				body: JSON.stringify({
@@ -469,7 +481,11 @@
 				}),
 				signal: ac.signal
 			});
-			if (!res.ok) throw new Error(`${res.status} ${await res.text().catch(() => '')}`);
+			if (!res.ok) {
+				const body = (await res.text().catch(() => '')).trim();
+				const hint = hadImages ? ` — “${model}” may not support images (the attached image was rejected)` : '';
+				throw new Error(`${res.status}${body ? ` ${body}` : ''}${hint}`);
+			}
 			const reader = res.body!.getReader();
 			const decoder = new TextDecoder();
 			let buffer = '';
@@ -527,6 +543,10 @@
 				await finalize(text, true).catch(() => {});
 			} else {
 				error = e instanceof Error ? e.message : String(e);
+				// The server may just have recorded evidence (a vision `false` from a
+				// rejected image turn) — pull it so attach blocking and chip demotion
+				// react now, not on the next reload.
+				void refreshConfig();
 			}
 		} finally {
 			aborter = null;
@@ -542,9 +562,10 @@
 		aborter?.abort();
 	}
 
-	// The server can invalidate cached capabilities mid-turn (a 4xx image turn
-	// clears the vision entry, a rejected effort clears reasoning) — pull the
-	// fresh config after every turn so the client never runs a stale copy.
+	// The server records capability evidence mid-turn (a successful image turn
+	// sets vision `true`, a rejected image turn sets `false`, a rejected effort
+	// clears reasoning) — pull the fresh config after every turn so the client
+	// never runs a stale copy.
 	async function refreshConfig() {
 		try {
 			config = await api<AppConfig>('/api/config');

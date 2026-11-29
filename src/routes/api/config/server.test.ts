@@ -1,8 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { GET, PUT } from './+server.js';
+import { loadConfig } from '#lib/config.js';
 
-// Per-suite scratch config, set before this file's $lib/config import: sibling
+// Per-suite scratch config, set before this file's #lib/config import: sibling
 // suites sharing one file would delete each other's config mid-test.
 vi.hoisted(() => {
 	process.env.LITECHAT_CONFIG = `${process.cwd()}/data/test-config-config.json`;
@@ -58,7 +59,9 @@ describe('PUT /api/config', () => {
 		expect(res.status).toBe(200);
 		expect(((await res.json()).servers[0] as { apiKey?: string }).apiKey).toBeUndefined();
 		expect(readCfg().servers[0].apiKey).toBe('secret-a');
-		expect(readCfg().servers[0].models).toEqual(['m1']);
+		// `models` is a re-derivable field split into the disposable cache file, so
+		// read it back through the merged view, not the raw main config.
+		expect(loadConfig().servers[0].models).toEqual(['m1']);
 	});
 
 	it('stores a new key for a new server id', async () => {

@@ -23,7 +23,22 @@ describe('parseModels', () => {
 
 	it('omits context when no key is present and tolerates garbage', () => {
 		expect(parseModels({ data: [{ id: 'x' }, 'junk', null, { id: '' }] }).ids).toEqual(['x']);
-		expect(parseModels(null)).toEqual({ ids: [], context: {} });
-		expect(parseModels({ data: 'nope' })).toEqual({ ids: [], context: {} });
+		expect(parseModels(null)).toEqual({ ids: [], context: {}, vision: {} });
+		expect(parseModels({ data: 'nope' })).toEqual({ ids: [], context: {}, vision: {} });
+	});
+
+	it('extracts per-model vision from provider metadata (only where a signal exists)', () => {
+		const out = parseModels({
+			data: [
+				{ id: 'a', capabilities: { vision: true } },
+				{ id: 'b', vision: false },
+				{ id: 'c', architecture: { input_modalities: ['image', 'text'] } },
+				{ id: 'd', architecture: { input_modalities: ['text'] } },
+				{ id: 'e' }, // no signal → absent from the map
+				{ id: 'f', capabilities: ['completion', 'vision'] }, // Ollama-style array
+				{ id: 'g', capabilities: ['completion'] }
+			]
+		});
+		expect(out.vision).toEqual({ a: true, b: false, c: true, d: false, f: true, g: false });
 	});
 });

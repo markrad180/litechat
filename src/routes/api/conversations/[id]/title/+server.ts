@@ -1,5 +1,5 @@
 import { json } from '@sveltejs/kit';
-import { activeServer, loadConfig } from '$lib/config.js';
+import { activeServer, loadConfig } from '#lib/config.js';
 import { getConversation, updateConversation } from '../../../../../server/conversations.js';
 
 // Background chat naming: one quick non-reasoning completion to the same model.

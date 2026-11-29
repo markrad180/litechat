@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import type { AttachmentMeta } from '$lib/types';
+import type { AttachmentMeta } from '#lib/types.js';
 import { extract } from './extract.js';
 
 const DATA_DIR = process.env.LITECHAT_DATA_DIR ?? path.join(process.cwd(), 'data', 'conversations');
@@ -13,8 +13,10 @@ export const LIMITS = {
 	maxTotal: 200 * 1024 * 1024 // 200 MB per conversation
 } as const;
 
-// ponytail: 150k-char per-file text cap, a per-file cap that scales if bigger docs matter
-const TEXT_CAP = 150_000;
+// ~2M chars ≈ 2000 pages; 4 MB RAM/file, 20 files max ≈ 80 MB. What's *sent* is
+// already budgeted by stuffAttachments, so a high per-file cap is safe.
+// ponytail: a dense 20 MB text PDF can extract past this; drop the cap for a hard guarantee.
+const TEXT_CAP = 2_000_000;
 
 function dirFor(convId: string): string {
 	if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(convId)) throw new Error(`Invalid conversation id: ${convId}`);

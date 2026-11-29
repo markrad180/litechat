@@ -1,7 +1,7 @@
 <script lang="ts">
 	import './+layout.css';
-	import favicon from '$lib/assets/favicon.svg';
-	import { getTheme } from '$lib/theme.svelte.js';
+	import favicon from '#lib/assets/favicon.svg';
+	import { getTheme } from '#lib/theme.svelte.js';
 	import darkCss from 'highlight.js/styles/dark.css?url';
 	import lightCss from 'highlight.js/styles/github.css?url'; // no light.css ships with hljs
 

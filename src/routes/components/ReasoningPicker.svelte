@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { ReasoningLevel } from '$lib/types.js';
+	import type { ReasoningLevel } from '#lib/types.js';
 
 	let {
 		level,

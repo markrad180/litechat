@@ -9,6 +9,7 @@ import type { AppConfig, ServerConfig } from './types.js';
 let dir: string;
 const cfgPath = () => path.join(dir, 'config.json');
 const legacyPath = () => path.join(dir, 'legacy.json');
+const cachePath = () => cfgPath().replace(/\.json$/, '.model-cache.json');
 
 beforeAll(() => {
 	dir = mkdtempSync(path.join(tmpdir(), 'harness-cfg-'));
@@ -16,6 +17,7 @@ beforeAll(() => {
 beforeEach(() => {
 	rmSync(cfgPath(), { force: true });
 	rmSync(legacyPath(), { force: true });
+	rmSync(cachePath(), { force: true });
 });
 afterAll(() => {
 	rmSync(dir, { recursive: true, force: true });
@@ -171,6 +173,67 @@ describe('loadConfig', () => {
 	it('throws on corrupt JSON', () => {
 		writeFileSync(cfgPath(), '{nope');
 		expect(() => loadConfig(cfgPath(), legacyPath())).toThrow();
+	});
+});
+
+describe('model-cache split', () => {
+	it('persists model data to a separate cache file and merges it back on load', () => {
+		saveConfig(
+			{
+				servers: [{ id: 's1', name: 'x', baseUrl: 'http://u/v1', apiKey: 'k', models: ['a'], vision: { a: true } }],
+				activeServerId: 's1',
+				accent: '',
+				theme: 'light'
+			},
+			cfgPath()
+		);
+		const main = JSON.parse(readFileSync(cfgPath(), 'utf8'));
+		expect(main.servers[0]).not.toHaveProperty('models');
+		expect(main.servers[0]).not.toHaveProperty('vision');
+		expect(main.servers[0].name).toBe('x'); // identity/settings stay in the main file
+		const cache = JSON.parse(readFileSync(cachePath(), 'utf8'));
+		expect(cache.byServer.s1.models).toEqual(['a']);
+		expect(cache.byServer.s1.vision).toEqual({ a: true });
+		expect(loadConfig(cfgPath(), legacyPath()).servers[0].vision).toEqual({ a: true }); // merged back
+	});
+
+	it('wipes a stale-epoch cache (drops capabilities) but keeps the main config', () => {
+		saveConfig(
+			{
+				servers: [{ id: 's1', name: 'x', baseUrl: 'http://u/v1', apiKey: 'k', models: ['a'] }],
+				activeServerId: 's1',
+				accent: '#fff',
+				theme: 'light'
+			},
+			cfgPath()
+		);
+		// simulate an older build's cache: stale epoch + a stale capability
+		const stale = JSON.parse(readFileSync(cachePath(), 'utf8'));
+		stale.epoch = 0;
+		stale.byServer.s1 = { models: ['a'], vision: { a: true } };
+		writeFileSync(cachePath(), JSON.stringify(stale));
+		const loaded = loadConfig(cfgPath(), legacyPath());
+		expect(loaded.servers[0].vision).toBeUndefined(); // stale capability wiped
+		expect(loaded.servers[0].models).toEqual([]); // re-derivable, reset to empty
+		expect(loaded.accent).toBe('#fff'); // user settings preserved
+		expect(loaded.activeServerId).toBe('s1');
+	});
+
+	it('drops inline model data from a legacy single-file config (the upgrade wipe)', () => {
+		writeFileSync(
+			cfgPath(),
+			JSON.stringify({
+				servers: [{ id: 's1', name: 'x', baseUrl: 'http://u/v1', apiKey: 'k', models: ['a'], vision: { a: true } }],
+				activeServerId: 's1',
+				accent: '',
+				theme: 'light'
+			})
+		);
+		const loaded = loadConfig(cfgPath(), legacyPath());
+		expect(loaded.servers[0].vision).toBeUndefined(); // stale inline vision gone
+		expect(loaded.servers[0].models).toEqual([]);
+		expect(loaded.servers[0].name).toBe('x'); // server identity preserved
+		expect(loaded.activeServerId).toBe('s1');
 	});
 });
 

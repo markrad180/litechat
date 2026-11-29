@@ -1,7 +1,7 @@
 <script lang="ts">
-	import { api } from '$lib/api.js';
-	import { getAccent, setAccent } from '$lib/accent.svelte.js';
-	import type { AppConfig } from '$lib/types.js';
+	import { api } from '#lib/api.js';
+	import { getAccent, setAccent } from '#lib/accent.svelte.js';
+	import type { AppConfig } from '#lib/types.js';
 
 	let {
 		config,

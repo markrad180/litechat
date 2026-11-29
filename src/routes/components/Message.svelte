@@ -1,8 +1,8 @@
 <script lang="ts">
-	import { parseSearchContent } from '$lib/tools/web-search.js';
-	import { renderMarkdown } from '$lib/md.js';
-	import { fmtCount, fmtRate, fmtWall } from '$lib/stats.js';
-	import type { AttachmentMeta, Message as ChatMessage, ReasoningLevel } from '$lib/types.js';
+	import { parseSearchContent } from '#lib/tools/web-search.js';
+	import { renderMarkdown } from '#lib/md.js';
+	import { fmtCount, fmtRate, fmtWall } from '#lib/stats.js';
+	import type { AttachmentMeta, Message as ChatMessage, ReasoningLevel } from '#lib/types.js';
 
 	let {
 		message,

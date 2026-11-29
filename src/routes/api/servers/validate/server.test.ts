@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { rmSync, writeFileSync } from 'node:fs';
 import { POST } from './+server.js';
 
-// Per-suite scratch config, set before this file's $lib/config import: sibling
+// Per-suite scratch config, set before this file's #lib/config import: sibling
 // suites sharing one file would delete each other's config mid-test.
 vi.hoisted(() => {
 	process.env.LITECHAT_CONFIG = `${process.cwd()}/data/test-config-validate.json`;
@@ -30,22 +30,24 @@ afterAll(() => {
 });
 
 describe('POST /api/servers/validate', () => {
-	it('returns models + modelContext and a conclusive-only vision map', async () => {
+	it('returns models + modelContext and a metadata-sourced vision map', async () => {
 		vi.stubGlobal(
 			'fetch',
 			vi
 				.fn()
-				// /models
+				// /models — vision comes from provider metadata, not completion probes
 				.mockResolvedValueOnce(
 					new Response(
-						JSON.stringify({ data: [{ id: 'm1', max_model_len: 8192 }, { id: 'm2' }, { id: 'm3' }] }),
+						JSON.stringify({
+							data: [
+								{ id: 'm1', max_model_len: 8192, capabilities: { vision: true } },
+								{ id: 'm2', architecture: { input_modalities: ['text'] } },
+								{ id: 'm3' }
+							]
+						}),
 						{ status: 200 }
 					)
 				)
-				// vision probes (worker order = model order): m1 200, m2 400, m3 500 (inconclusive → omitted)
-				.mockResolvedValueOnce(new Response('ok', { status: 200 }))
-				.mockResolvedValueOnce(new Response('nope', { status: 400 }))
-				.mockResolvedValueOnce(new Response('down', { status: 500 }))
 		);
 		const res = await POST({ request: validateRequest({ baseUrl: 'http://up/v1', apiKey: 'k' }) });
 		expect(res.status).toBe(200);

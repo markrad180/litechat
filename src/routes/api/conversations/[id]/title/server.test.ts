@@ -2,8 +2,9 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { POST } from './+server.js';
+import { saveConfig } from '#lib/config.js';
 
-// Per-suite scratch config, set before this file's $lib/config import: sibling
+// Per-suite scratch config, set before this file's #lib/config import: sibling
 // suites sharing one file would delete each other's config mid-test.
 vi.hoisted(() => {
 	process.env.LITECHAT_CONFIG = `${process.cwd()}/data/test-config-title.json`;
@@ -26,14 +27,17 @@ function fixtureConversation(messages: unknown[]) {
 }
 
 function writeCfg(active = true) {
-	writeFileSync(
-		configPath,
-		JSON.stringify({
-			// no conversation model in the fixture — the title falls back to the active
-			// server's models[0], the new defaultModel replacement
+	// No conversation model in the fixture — the title falls back to the active
+	// server's models[0]. `models` lives in the disposable cache file now, so seed
+	// through saveConfig (which writes main + cache) rather than the main file alone.
+	saveConfig(
+		{
 			servers: [{ id: 's1', name: 'test', baseUrl: 'http://test/v1', apiKey: '', models: ['m1'] }],
-			activeServerId: active ? 's1' : null
-		})
+			activeServerId: active ? 's1' : null,
+			accent: '',
+			theme: 'light'
+		},
+		configPath
 	);
 }
 
@@ -46,6 +50,7 @@ beforeAll(() => {
 });
 afterAll(() => {
 	rmSync(configPath, { force: true });
+	rmSync(configPath.replace(/\.json$/, '.model-cache.json'), { force: true });
 	rmSync(convPath, { force: true });
 });
 

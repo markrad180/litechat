@@ -64,7 +64,8 @@ export interface Conversation {
 	title: string;
 	createdAt: number;
 	updatedAt: number;
-	model?: string;
+	model?: string; // the model the chat is currently on (picker's last pick)
+	lastModel?: string; // the model that generated the most recent assistant turn
 	messages: Message[];
 	attachments?: AttachmentMeta[]; // per-conversation; stuffed into context every turn
 	webTools?: boolean; // web_search + web_fetch on/off; calculator is always available
@@ -88,7 +89,7 @@ export interface ServerConfig {
 	models: string[]; // last successful /models fetch; offline picker cache
 	contextWindow?: number; // whole-model ceiling (e.g. max_model_len); used when modelContext lacks the active model
 	modelContext?: Record<string, number>; // per-model ceilings detected from /models
-	vision?: Record<string, boolean>; // per-model vision capability from the tiny-image probe; missing = unprobed
+	vision?: Record<string, boolean>; // per-model vision from /models metadata + observed turns (never a probe); missing = unknown → optimistic
 	reasoning?: Record<string, ReasoningLevel[]>; // per-model accepted efforts from the probe; [] = none; missing = unprobed
 	lastModel?: string; // last model chosen in the picker for this server; restored on load
 }
@@ -101,4 +102,20 @@ export interface AppConfig {
 	sidebarWidth?: number; // px, 180..480; missing = default 260
 	composerHeight?: number; // px; 0/missing = auto-grow
 	contextReserve?: number; // fraction of the context window reserved for output, 0..1 (default 0.11); universal, not per-server
+}
+
+// Re-derivable per-model data (from /models + on-demand probes). Persisted in a
+// separate, disposable file so an upgrade can wipe it (stale capabilities) without
+// touching the user's servers/settings. The in-memory ServerConfig still carries
+// these fields merged in — only the persistence layer splits/merges them.
+export interface ModelCacheEntry {
+	models?: string[];
+	modelContext?: Record<string, number>;
+	vision?: Record<string, boolean>;
+	reasoning?: Record<string, ReasoningLevel[]>;
+}
+
+export interface ModelCacheFile {
+	epoch: number; // bumped in code when the probing logic changes; a stale epoch wipes the cache on load
+	byServer: Record<string, ModelCacheEntry>;
 }

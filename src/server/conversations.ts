@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import type { Conversation, ConversationMeta, ReasoningLevel } from '$lib/types';
+import type { Conversation, ConversationMeta, ReasoningLevel } from '#lib/types.js';
 
 // Run from the project root: `npm run dev` or `node build`.
 // LITECHAT_DATA_DIR (e2e only): a separate store so the suite never shares the user's chats.
@@ -85,11 +85,12 @@ export async function createConversation(p: {
 export async function updateConversation(
 	id: string,
 	patch: Partial<
-		Pick<Conversation, 'title' | 'model' | 'messages' | 'attachments' | 'webTools' | 'reasoning'>
-	>
+		Pick<Conversation, 'title' | 'model' | 'lastModel' | 'messages' | 'attachments' | 'webTools' | 'reasoning'>
+	>,
+	touch = true // false = no activity bump (model-only patches must not re-sort the sidebar)
 ): Promise<Conversation> {
 	const conv = await getConversation(id);
-	const updated: Conversation = { ...conv, ...patch, id, updatedAt: Date.now() };
+	const updated: Conversation = { ...conv, ...patch, id, ...(touch ? { updatedAt: Date.now() } : {}) };
 	await write(updated);
 	return updated;
 }

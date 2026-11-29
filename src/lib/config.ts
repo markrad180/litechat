@@ -1,12 +1,26 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import type { AppConfig, ReasoningLevel, ServerConfig } from '$lib/types';
+import type { AppConfig, ModelCacheEntry, ModelCacheFile, ReasoningLevel, ServerConfig } from '#lib/types.js';
 
 // Run from the project root: `npm run dev` or `node build`. LITECHAT_CONFIG
 // overrides the path so tests point at a scratch file, never the user's config.
 const CONFIG_PATH = process.env.LITECHAT_CONFIG ?? path.join(process.cwd(), 'data', 'config.json');
 const LEGACY_PATH = path.join(process.cwd(), 'config.json');
+
+// Bumped when the probing/capability logic changes in a way that invalidates cached
+// results. A model-cache file carrying an older epoch is wiped on load (stale
+// capabilities reset) while the main config — the user's servers and settings — is
+// preserved. This is how an upgrade clears a user's stale model cache for them.
+const CURRENT_MODEL_EPOCH = 1;
+
+// Per-server fields that are re-derivable (from /models + on-demand probes) and live in
+// the disposable model-cache file, not the main config.
+const MODEL_CACHE_FIELDS = ['models', 'modelContext', 'vision', 'reasoning'] as const;
+
+function cachePathOf(configPath: string): string {
+	return configPath.replace(/\.json$/, '.model-cache.json');
+}
 
 export const defaultConfig: AppConfig = {
 	servers: [],
@@ -94,7 +108,35 @@ export function activeServer(cfg: AppConfig): ServerConfig | null {
 	return cfg.servers.find((s) => s.id === cfg.activeServerId) ?? null;
 }
 
+// Read the model-cache file. A missing file, a corrupt file, or a stale epoch is a
+// wipe (empty) — `dirty` signals the on-disk cache needs (re)writing.
+function loadModelCacheFile(
+	cachePath: string
+): { byServer: ModelCacheFile['byServer']; dirty: boolean } {
+	if (!existsSync(cachePath)) return { byServer: {}, dirty: true };
+	let file: ModelCacheFile;
+	try {
+		file = JSON.parse(readFileSync(cachePath, 'utf8')) as ModelCacheFile;
+	} catch {
+		return { byServer: {}, dirty: true };
+	}
+	if (file.epoch !== CURRENT_MODEL_EPOCH) return { byServer: {}, dirty: true }; // stale → wipe
+	return { byServer: file.byServer ?? {}, dirty: false };
+}
+
+// Pull the re-derivable fields off a server into a cache entry.
+function modelCacheOf(s: ServerConfig): ModelCacheEntry {
+	const out: ModelCacheEntry = {};
+	const rec = s as unknown as Record<string, unknown>;
+	for (const k of MODEL_CACHE_FIELDS) {
+		const v = rec[k];
+		if (v !== undefined) (out as Record<string, unknown>)[k] = v;
+	}
+	return out;
+}
+
 export function loadConfig(configPath = CONFIG_PATH, legacyPath = LEGACY_PATH): AppConfig {
+	const cachePath = cachePathOf(configPath);
 	if (existsSync(configPath)) {
 		let raw: unknown;
 		try {
@@ -106,18 +148,32 @@ export function loadConfig(configPath = CONFIG_PATH, legacyPath = LEGACY_PATH): 
 		}
 		const rec = (raw ?? {}) as Record<string, unknown>;
 		if (Array.isArray(rec.servers)) {
-			// v3 — normalize and return. The reserve used to live per-server; hoist it
-			// to the universal app-level slot and strip it from the records (idempotent:
-			// a top-level value always wins, so this never needs a disk write-back).
-			// Older files carry the reserve per-server — read it off the raw shape.
+			// v3 — normalize. Servers may still carry inline cache fields from a
+			// pre-split (legacy) file; drop them here, since the model-cache file is now
+			// the source of truth for re-derivable data (and a stale-epoch cache is wiped).
 			const rawServers = rec.servers as (ServerConfig & { contextReserve?: number })[];
 			const reserve =
 				typeof rec.contextReserve === 'number'
 					? rec.contextReserve
 					: rawServers.find((s) => typeof s.contextReserve === 'number')?.contextReserve;
-			const servers = rawServers.map(({ contextReserve: _contextReserve, ...s }) => s);
-			return {
-				servers,
+			let strippedAny = false;
+			const servers = rawServers.map(({ contextReserve: _contextReserve, ...s }) => {
+				const rec = s as unknown as Record<string, unknown>;
+				for (const k of MODEL_CACHE_FIELDS)
+					if (k in rec) {
+						delete rec[k];
+						strippedAny = true;
+					}
+				return s;
+			});
+			const cache = loadModelCacheFile(cachePath);
+			const cfg: AppConfig = {
+				// `models` is required on ServerConfig (seedModel indexes it); a wiped/
+				// empty cache must still yield an array, never undefined.
+				servers: servers.map((s) => {
+					const entry = cache.byServer[s.id] ?? {};
+					return { ...s, ...entry, models: entry.models ?? [] };
+				}),
 				activeServerId: typeof rec.activeServerId === 'string' ? rec.activeServerId : null,
 				accent: typeof rec.accent === 'string' ? rec.accent : '',
 				theme: rec.theme === 'dark' ? 'dark' : 'light',
@@ -125,6 +181,10 @@ export function loadConfig(configPath = CONFIG_PATH, legacyPath = LEGACY_PATH): 
 				...(typeof rec.composerHeight === 'number' ? { composerHeight: rec.composerHeight } : {}),
 				...(reserve !== undefined ? { contextReserve: reserve } : {})
 			};
+			// Persist the split once — legacy inline fields stripped and/or the cache was
+			// missing/stale (wiped). Steady state (nothing stripped, cache fresh) is read-only.
+			if (strippedAny || cache.dirty) saveConfig(cfg, configPath);
+			return cfg;
 		}
 		// v2 single-endpoint → wrap, persist the migrated shape, return it.
 		const migrated = toServers(rec as LegacySingle);
@@ -149,5 +209,21 @@ export function loadConfig(configPath = CONFIG_PATH, legacyPath = LEGACY_PATH): 
 
 export function saveConfig(cfg: AppConfig, configPath = CONFIG_PATH): void {
 	mkdirSync(path.dirname(configPath), { recursive: true });
-	writeFileSync(configPath, JSON.stringify(cfg, null, '\t'));
+	// Main config: identity/settings only — the re-derivable model-cache fields are split
+	// out so an upgrade can wipe them without touching the user's servers and settings.
+	const main: Record<string, unknown> = {
+		...cfg,
+		servers: cfg.servers.map((s) => {
+			const out = { ...s } as unknown as Record<string, unknown>;
+			for (const k of MODEL_CACHE_FIELDS) delete out[k];
+			return out;
+		})
+	};
+	writeFileSync(configPath, JSON.stringify(main, null, '\t'));
+	// Model cache: the re-derivable per-model data, stamped with the current epoch.
+	const cache: ModelCacheFile = {
+		epoch: CURRENT_MODEL_EPOCH,
+		byServer: Object.fromEntries(cfg.servers.map((s) => [s.id, modelCacheOf(s)]))
+	};
+	writeFileSync(cachePathOf(configPath), JSON.stringify(cache, null, '\t'));
 }
