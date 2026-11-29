@@ -50,7 +50,15 @@ if [ "$ready" = 1 ]; then
 	echo ""
 	echo "LiteChat is running at $URL — opening your browser..."
 	case "$(uname)" in
-	Darwin) open "$URL" ;;
+	Darwin)
+		if [ -d "/Applications/Google Chrome.app" ]; then
+			# App-mode window on its own profile: script-closable (unlike a plain tab),
+			# so the in-app power button can really close it; the dedicated
+			# user-data-dir keeps this instance independent of any running Chrome.
+			open -na "Google Chrome" --args --app="$URL" --user-data-dir="$HOME/.litechat/chrome-profile"
+		else
+			open "$URL"
+		fi ;;
 	*) command -v xdg-open >/dev/null 2>&1 && xdg-open "$URL" ;;
 	esac
 	wait "$DEV_PID"

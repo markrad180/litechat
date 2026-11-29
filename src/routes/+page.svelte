@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { fade } from 'svelte/transition';
+	import { onMount, untrack } from 'svelte';
 	import { replaceState } from '$app/navigation';
 	import ConversationList from './components/ConversationList.svelte';
 	import Message from './components/Message.svelte';
@@ -70,6 +71,7 @@
 	const dragging = $derived(dragDepth > 0);
 	let pendingDelete = $state<string | null>(null);
 	let pendingShutdown = $state(false);
+	let shutdownState = $state<'off' | 'stopping' | 'stopped'>('off');
 	let chatEl: HTMLDivElement | null = $state(null);
 	const savedSidebarW = page.data.config?.sidebarWidth;
 	let sidebarW = $state(typeof savedSidebarW === 'number' && savedSidebarW >= 180 && savedSidebarW <= 480 ? savedSidebarW : 260);
@@ -381,11 +383,25 @@
 		return () => document.removeEventListener('keydown', onKey);
 	});
 
-	function confirmShutdown() {
+	async function confirmShutdown() {
+		shutdownState = 'stopping';
+		pendingShutdown = false;
 		// sendBeacon is guaranteed to deliver on page unload, unlike a fetch
 		// that window.close() can abort; fall back if it can't queue.
 		if (!navigator.sendBeacon('/api/shutdown')) void fetch('/api/shutdown', { method: 'POST' }).catch(() => {});
+		// start.sh opens a Chrome app window, which closes for real here; on a
+		// user-opened tab every browser ignores close(), so poll until the server
+		// is gone and swap to the stopped screen instead.
 		window.close();
+		for (;;) {
+			await new Promise((r) => setTimeout(r, 300));
+			try {
+				await fetch('/api/config', { cache: 'no-store' });
+			} catch {
+				break; // connection refused — the server is down
+			}
+		}
+		shutdownState = 'stopped';
 	}
 
 	async function updateConversation(patch: Record<string, unknown>) {
@@ -662,17 +678,53 @@
 		config = cfg;
 	}
 
-	// Scroll on real changes only: new messages (count), a new conversation (id), or
-	// streaming content. Setting picks replace `active` with equal content — they must not scroll.
+	// Soft-follow (Gemini-style): track the stream only while the user sits at the
+	// bottom. Scrolling up — during thinking or output — stops the follow; scrolling
+	// back to the bottom resumes it. Conversation switches and a just-sent message
+	// force the snap. (Setting picks replace `active` with equal content — no scroll.)
 	const msgCount = $derived(active?.messages.length ?? 0);
 	const activeId = $derived(active?.id ?? '');
+	let chatPinned = $state(true);
+	function onChatScroll() {
+		if (chatEl) chatPinned = chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight < 8;
+	}
+	// The Latest chip's way back: real scroll events flip chatPinned as the smooth
+	// glide reaches the bottom (the follow effect snaps the last few px). Lazy
+	// images can move the bottom mid-glide — when scrolling settles near-but-short
+	// of the tail, glide once more. (scrollend: Chrome/FF/Safari 18+; where absent,
+	// the single glide is what you get.)
+	function jumpLatest() {
+		if (!chatEl) return;
+		const el = chatEl;
+		const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+		const glide = () => el.scrollTo({ top: el.scrollHeight, behavior: reduce ? 'auto' : 'smooth' });
+		glide();
+		if (reduce) return;
+		el.addEventListener('scrollend', () => {
+			const d = el.scrollHeight - el.scrollTop - el.clientHeight;
+			if (d > 8 && d < 400) glide(); // >400 means the user scrolled up mid-glide — hands off
+		}, { once: true });
+	}
 	$effect(() => {
+		void activeId; // conversation switch → always land at the bottom
+		if (chatEl) {
+			chatEl.scrollTop = chatEl.scrollHeight;
+			chatPinned = true;
+		}
+	});
+	let lastSent = '';
+	$effect(() => {
+		const force = sentText !== '' && sentText !== lastSent;
+		lastSent = sentText;
 		void msgCount;
-		void activeId;
 		void sentText;
 		void liveText;
 		void liveReasoning;
-		if (chatEl) chatEl.scrollTop = chatEl.scrollHeight;
+		// untrack: scrolling back into the bottom 8px flips chatPinned — a reactive
+		// read would re-run this effect and hard-snap scrollTop, clipping the last
+		// few px of a smooth glide (the tiny jump). Only content changes scroll.
+		const pinned = untrack(() => chatPinned);
+		if (chatEl && (pinned || force)) chatEl.scrollTop = chatEl.scrollHeight;
 	});
 
 	// Context-usage indicator: real prompt tokens from the last turn vs the working limit.
@@ -755,7 +807,7 @@
 				</div>
 			{/if}
 
-			<div class="chat-scroll" bind:this={chatEl}>
+			<div class="chat-scroll" bind:this={chatEl} onscroll={onChatScroll}>
 				<div class="thread">
 					{#if (!active || active.messages.length === 0) && !sentText && !streaming}
 						<div class="empty-state">
@@ -798,6 +850,15 @@
 						{#if trimmedNote}
 							<div class="trim-note">{trimmedNote}</div>
 						{/if}
+					{/if}
+				</div>
+				<div class="chat-tail">
+					{#if !chatPinned}
+						<div class="chat-fade" transition:fade={{ duration: 100 }} aria-hidden="true"></div>
+					<button class="jump-latest" transition:fade={{ duration: 100 }} onclick={jumpLatest}>
+							<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14" /><path d="m19 12-7 7-7-7" /></svg>
+							Latest
+						</button>
 					{/if}
 				</div>
 			</div>
@@ -918,6 +979,18 @@
 				<button class="btn-ghost" onclick={() => (pendingShutdown = false)}>Cancel</button>
 				<button class="btn-danger" onclick={() => confirmShutdown()}>Stop app</button>
 			</div>
+		</div>
+	</div>
+{/if}
+{#if shutdownState !== 'off'}
+	<div class="modal-overlay" role="status" aria-live="polite">
+		<div class="confirm-modal">
+			{#if shutdownState === 'stopping'}
+				<h2>Stopping LiteChat…</h2>
+			{:else}
+				<h2>LiteChat has stopped</h2>
+				<p>You can close this tab now. Your chats stay saved.</p>
+			{/if}
 		</div>
 	</div>
 {/if}

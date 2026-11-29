@@ -2,6 +2,21 @@
 
 All notable changes to LiteChat are documented here.
 
+## [0.4.2] - 2026-11-28
+
+### Added
+
+- A "Latest" chip floats over the bottom of the chat whenever you're scrolled above the newest message: one click glides you back and resumes following. A soft gradient above the composer fade makes the scrolled-past text dissolve out of view.
+
+### Changed
+
+- Streaming now soft-follows: the chat tracks new content only while you sit at the bottom. Scrolling up during the thinking phase or during the reply itself — lets go immediately and the stream keeps typing behind you; scrolling back down resumes the follow. Previously every streamed token yanked you back to the bottom, so you couldn't read anything while the model worked.
+- On macOS with Chrome installed, `start.sh` opens LiteChat as a Chrome app window (no tab strip; its own private profile at `~/.litechat/chrome-profile`), which a page may close — so the power button now really closes the window. Without Chrome, the app opens in your default browser as before.
+
+### Fixed
+
+- Stopping the app no longer strands the tab. Browsers forbid a page from closing a tab the user opened, so after the server confirms dead, the page swaps to a clear "LiteChat has stopped — you can close this tab" screen instead of freezing on a dead server.
+
 ## [0.4.1] - 2026-11-28
 
 ### Changed
