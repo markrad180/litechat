@@ -84,7 +84,7 @@ type WireMessage = Omit<Message, 'tool_calls'> & { tool_calls?: WireToolCall[] }
 
 export function toWire(messages: Message[]): WireMessage[] {
 	return messages.map((m): WireMessage => {
-		const { reasoning, reasoningLevel, stats, attachmentIds, tool_calls, ...rest } = m; // display-only, stays off the wire
+		const { reasoning, reasoningLevel, stats, attachmentIds, versions, activeVersion, tool_calls, ...rest } = m; // display-only, stays off the wire
 		if (m.tool_calls) {
 			return {
 				...rest,
@@ -151,7 +151,7 @@ export function trimHistory(
 	return { messages: out, trimmed };
 }
 
-async function streamUpstream(
+export async function streamUpstream(
 	endpoint: ServerConfig,
 	body: unknown,
 	emit: Emit,

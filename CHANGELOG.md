@@ -2,6 +2,30 @@
 
 All notable changes to LiteChat are documented here.
 
+## [0.5.0] - 2026-12-08
+
+### Added
+
+- **Response tailoring:** rewrite any assistant reply in place from the pencil-in-square button on the stats row. Opens a compact, horizontally blooming pill menu grouped into **Length** (Condense, Expand, TL;DR, ELI5), **Format** (Paragraph, Bullet, Table, Action Items), **Tone** (Humanize, Professional, Casual), and **Custom** (one-off instructions or saved presets managed in **Settings → Tailors**). Modified replies show a unified accent-tinted pill with version switching (`‹ 1/N ›`), original preservation, chaining, and version removal, while keeping your scroll position anchored under the cursor.
+- **Nested folders:** organize chats into alphabetically sorted folders up to 5 levels deep with drag-and-drop, inline rename for folders and chats, non-destructive folder deletion (chats and subfolders move up a level), and unified `⋯` / right-click menus across the sidebar and search results.
+- **Pinned & starred conversations:** pin chats to a Pinned section at the top of the sidebar (with folder breadcrumbs), star chats with accent-colored stars, and filter to starred chats from the sidebar toggle without changing activity ordering.
+- **Chat search:** search chat titles and message bodies from the sidebar (`⌘K` / `Ctrl+K`) with ranked snippet previews, starred filtering, keyboard navigation, and jump-to-message word highlighting that stays visible until you scroll away.
+- **Clipboard images & files:** paste screenshots, copied images, or Finder/Explorer files straight into the message box (or anywhere outside inputs) without breaking rich-text or spreadsheet paste.
+- **Custom data directory (cloud-sync ready):** choose a custom folder (e.g., Google Drive, OneDrive, iCloud Drive) in **Settings → Storage** via the native OS folder picker or path input, with safe copy, move, load-existing, start-fresh, reset, open-in-file-manager, and delete-local-data actions — plus zero-restart hot-reloading, unmounted-drive recovery, and focus-triggered sync refresh.
+- **Configurable thread width:** pick **Narrow** (720px), **Fit** (default: 720px prose with tables and code blocks expanding up to 1040px), or **Wide** (1120px) in **Settings → Visual**, responsive to sidebar resizing.
+- **Formatted Markdown tables:** GFM tables render in horizontally scrollable, frosted-glass containers with crisp header contrast in both light and dark mode.
+
+### Changed
+
+- **Encrypted local API key storage:** server API keys are now encrypted at rest with AES-256-GCM in machine-local `~/.litechat/secrets.enc` (`0600`) and are never written in plaintext to `config.json`. Existing plaintext keys migrate automatically on first load. Model capability caches also moved to machine-local `~/.litechat/model-cache.json`.
+- **Links open in new tabs:** external markdown and HTML links in assistant responses open in a new tab with `rel="noopener noreferrer"`, and dangerous protocols (`javascript:`, `data:`, `vbscript:`) are blocked.
+- **UI polish:** Settings now uses a modern 4-tab sliding segmented control (`Servers`, `Visual`, `Tailors`, `Storage`), stats metrics use fixed column widths with tabular numerals so controls don't shift horizontally when flipping versions, the search bar matches the New Chat button geometry, and sidebar section headers stay visible whenever a section has items.
+
+### Fixed
+
+- Partial `PUT /api/config` updates no longer drop existing optional settings (`sidebarWidth`, `composerHeight`, `contextReserve`, `customTailors`, `threadWidth`).
+- Dragging conversations or folders inside the sidebar no longer triggers the full-window file-drop overlay.
+
 ## [0.4.2] - 2026-11-28
 
 ### Added

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { extractPastedFiles } from '#lib/clipboard.js';
 	import type { PendingAttachment } from '#lib/types.js';
 
 	let {
@@ -46,6 +47,14 @@
 			e.preventDefault();
 			submit();
 		}
+	}
+
+	function onPaste(e: ClipboardEvent) {
+		if (disabled) return;
+		const files = extractPastedFiles(e.clipboardData);
+		if (!files.length) return;
+		e.preventDefault();
+		onattach?.(files);
 	}
 
 	function pickFiles() {
@@ -132,6 +141,7 @@
 		style:min-height={minH !== null ? `${minH}px` : undefined}
 		style:max-height={minH !== null ? `${minH}px` : undefined}
 		onkeydown={onKeydown}
+		onpaste={onPaste}
 		{placeholder}
 		{disabled}
 		aria-label="Message"
@@ -142,7 +152,7 @@
 			onclick={pickFiles}
 			disabled={disabled}
 			aria-label="Attach files"
-			title="Attach files — or drag them anywhere in the app"
+			title="Attach files — drag anywhere or paste from clipboard"
 		>
 			<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" /></svg>
 		</button>

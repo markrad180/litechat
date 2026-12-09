@@ -2,37 +2,26 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { Conversation, ConversationMeta, ReasoningLevel } from '#lib/types.js';
-
-// Run from the project root: `npm run dev` or `node build`.
-// LITECHAT_DATA_DIR (e2e only): a separate store so the suite never shares the user's chats.
-const DATA_DIR = process.env.LITECHAT_DATA_DIR ?? path.join(process.cwd(), 'data', 'conversations');
+import { getConversationsDir, writeJsonAtomic } from './storage.js';
 
 function fileFor(id: string): string {
 	if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(id)) throw new Error(`Invalid conversation id: ${id}`);
-	return path.join(DATA_DIR, `${id}.json`);
+	return path.join(getConversationsDir(), `${id}.json`);
 }
 
 async function write(conv: Conversation): Promise<void> {
-	await fs.mkdir(DATA_DIR, { recursive: true });
-	// Atomic publish: a lister reading mid-writeFile sees truncated JSON and
-	// skips the conversation (the list drops a row until the next refresh).
-	// rename on the same filesystem is atomic, so readers see old-or-new only.
-	// ponytail: a crashed write leaves a .tmp-* file behind; harmless (the list
-	// only reads *.json), swept on next write of the same id if it ever matters.
-	const dest = fileFor(conv.id);
-	const tmp = `${dest}.tmp-${randomUUID()}`;
-	await fs.writeFile(tmp, JSON.stringify(conv, null, '\t'));
-	await fs.rename(tmp, dest);
+	await writeJsonAtomic(fileFor(conv.id), conv);
 }
 
 export async function listConversations(): Promise<ConversationMeta[]> {
-	await fs.mkdir(DATA_DIR, { recursive: true });
-	const files = (await fs.readdir(DATA_DIR)).filter((f) => f.endsWith('.json'));
+	const dir = getConversationsDir();
+	await fs.mkdir(dir, { recursive: true });
+	const files = (await fs.readdir(dir)).filter((f) => f.endsWith('.json') && !f.includes('.tmp-'));
 	const convs = (
 		await Promise.all(
 			files.map(async (f) => {
 				try {
-					return JSON.parse(await fs.readFile(path.join(DATA_DIR, f), 'utf8')) as Conversation;
+					return JSON.parse(await fs.readFile(path.join(dir, f), 'utf8')) as Conversation;
 				} catch {
 					return null; // unreadable/corrupt file — skip, don't crash the list
 				}
@@ -42,14 +31,25 @@ export async function listConversations(): Promise<ConversationMeta[]> {
 	return convs
 		.filter((c) => (c.messages?.length ?? 0) > 0) // empty chats (no messages) aren't listed
 		.sort((a, b) => b.updatedAt - a.updatedAt)
-		.map(({ id, title, updatedAt, model }) => ({ id, title, updatedAt, model }));
+		.map(({ id, title, updatedAt, model, folderId, pinned, starred }) => ({
+			id,
+			title,
+			updatedAt,
+			model,
+			folderId: folderId ?? null,
+			pinned: Boolean(pinned),
+			starred: Boolean(starred)
+		}));
 }
 
-// ponytail: backfill v3 fields on old files at the single read path; delete once no pre-v3 files exist
+// ponytail: backfill v3/v5 fields on old files at the single read path
 function withDefaults(c: Conversation): Conversation {
 	c.webTools ??= true;
 	c.reasoning ??= 'medium';
 	c.attachments ??= [];
+	c.folderId ??= null;
+	c.pinned ??= false;
+	c.starred ??= false;
 	return c;
 }
 
@@ -66,6 +66,7 @@ export async function createConversation(p: {
 	model?: string;
 	webTools?: boolean;
 	reasoning?: ReasoningLevel;
+	folderId?: string | null;
 }): Promise<Conversation> {
 	const now = Date.now();
 	const conv: Conversation = {
@@ -76,7 +77,10 @@ export async function createConversation(p: {
 		model: p.model,
 		messages: [],
 		webTools: p.webTools ?? true,
-		reasoning: p.reasoning ?? 'medium'
+		reasoning: p.reasoning ?? 'medium',
+		folderId: p.folderId ?? null,
+		pinned: false,
+		starred: false
 	};
 	await write(conv);
 	return conv;
@@ -85,9 +89,12 @@ export async function createConversation(p: {
 export async function updateConversation(
 	id: string,
 	patch: Partial<
-		Pick<Conversation, 'title' | 'model' | 'lastModel' | 'messages' | 'attachments' | 'webTools' | 'reasoning'>
+		Pick<
+			Conversation,
+			'title' | 'model' | 'lastModel' | 'messages' | 'attachments' | 'webTools' | 'reasoning' | 'folderId' | 'pinned' | 'starred'
+		>
 	>,
-	touch = true // false = no activity bump (model-only patches must not re-sort the sidebar)
+	touch = true // false = no activity bump (model-only / metadata patches must not re-sort the sidebar)
 ): Promise<Conversation> {
 	const conv = await getConversation(id);
 	const updated: Conversation = { ...conv, ...patch, id, ...(touch ? { updatedAt: Date.now() } : {}) };
@@ -98,5 +105,5 @@ export async function updateConversation(
 export async function deleteConversation(id: string): Promise<void> {
 	await fs.unlink(fileFor(id)).catch(() => {});
 	// attachments live in a per-conversation dir; the JSON filter above ignores it
-	await fs.rm(path.join(DATA_DIR, id), { recursive: true, force: true }).catch(() => {});
+	await fs.rm(path.join(getConversationsDir(), id), { recursive: true, force: true }).catch(() => {});
 }

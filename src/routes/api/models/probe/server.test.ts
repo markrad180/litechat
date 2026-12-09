@@ -42,6 +42,8 @@ beforeAll(() => writeCfg());
 afterAll(() => {
 	rmSync(testConfig, { force: true });
 	rmSync(cachePath, { force: true });
+	rmSync(testConfig.replace(/\.json$/, '.secrets.enc'), { force: true });
+	rmSync(testConfig.replace(/\.json$/, '.secrets.key'), { force: true });
 });
 
 describe('POST /api/models/probe (reasoning effort set)', () => {

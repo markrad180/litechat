@@ -34,6 +34,29 @@ export interface AttachmentMeta {
 	createdAt: number;
 }
 
+export type TailorCategory = 'length' | 'format' | 'tone' | 'custom';
+
+export interface TailorPreset {
+	id: string; // built-in slug (e.g. 'humanize') or uuid for custom presets
+	label: string; // trimmed, 1..32 chars
+	description?: string; // short UI hint
+	category?: TailorCategory;
+	prompt: string; // trimmed, 1..2000 chars
+	builtIn?: boolean;
+}
+
+export interface MessageVersion {
+	content: string;
+	label: string; // 'Original', preset label, or 'Custom'
+	presetId?: string;
+	customInstruction?: string; // raw one-off custom text (for hover tooltip)
+	model?: string;
+	reasoning?: string;
+	reasoningLevel?: ReasoningLevel;
+	stats?: TurnStats;
+	createdAt: number;
+}
+
 export interface Message {
 	role: Role;
 	// string everywhere persisted; ContentBlock[] is wire-only (images on the sending turn).
@@ -45,6 +68,8 @@ export interface Message {
 	reasoning?: string; // display-only thinking; never sent upstream (toWire strips it)
 	reasoningLevel?: ReasoningLevel; // display-only: which level produced the thinking
 	stats?: TurnStats; // display-only per-turn performance
+	versions?: MessageVersion[]; // present only after first tailor; index 0 is ALWAYS Original
+	activeVersion?: number; // index into versions[]; top-level content/reasoning/reasoningLevel/stats ALWAYS mirror versions[activeVersion]
 }
 
 // Client-side composer chip state: a file from picker/drag before (or during) the
@@ -59,6 +84,15 @@ export interface PendingAttachment {
 	meta?: AttachmentMeta;
 }
 
+export interface Folder {
+	id: string; // uuid
+	name: string; // trimmed, 1..80 chars
+	parentId: string | null; // null = top-level (depth 1); max depth 3
+	collapsed?: boolean; // default false
+	createdAt: number;
+	updatedAt: number;
+}
+
 export interface Conversation {
 	id: string;
 	title: string;
@@ -70,6 +104,9 @@ export interface Conversation {
 	attachments?: AttachmentMeta[]; // per-conversation; stuffed into context every turn
 	webTools?: boolean; // web_search + web_fetch on/off; calculator is always available
 	reasoning?: ReasoningLevel;
+	folderId?: string | null; // null/undefined = unfiled root
+	pinned?: boolean; // default false
+	starred?: boolean; // default false
 }
 
 export interface ConversationMeta {
@@ -77,6 +114,23 @@ export interface ConversationMeta {
 	title: string;
 	updatedAt: number;
 	model?: string;
+	folderId?: string | null;
+	pinned?: boolean;
+	starred?: boolean;
+}
+
+export interface SearchHit {
+	id: string;
+	title: string;
+	updatedAt: number;
+	folderId?: string | null;
+	folderPath?: string; // e.g. "Work / Q4"
+	pinned?: boolean;
+	starred?: boolean;
+	matchType: 'title' | 'message';
+	messageIndex?: number; // exact index in Conversation.messages
+	snippet?: string; // ~120-char excerpt centered around first match
+	matchedTerms: string[]; // lowercased unique query terms for safe client highlighting
 }
 
 // One LLM server. Capability records are per-server: the same model id on two
@@ -94,14 +148,47 @@ export interface ServerConfig {
 	lastModel?: string; // last model chosen in the picker for this server; restored on load
 }
 
+export type ThreadWidth = 'narrow' | 'fit' | 'wide';
+
 export interface AppConfig {
 	servers: ServerConfig[];
 	activeServerId: string | null; // null = unconfigured (drives the server flow)
 	accent?: string; // '' = unset (fall back to the CSS default)
 	theme?: 'light' | 'dark'; // missing = light
+	threadWidth?: ThreadWidth; // missing = 'fit'
 	sidebarWidth?: number; // px, 180..480; missing = default 260
 	composerHeight?: number; // px; 0/missing = auto-grow
 	contextReserve?: number; // fraction of the context window reserved for output, 0..1 (default 0.11); universal, not per-server
+	customTailors?: TailorPreset[];
+}
+
+export interface StorageInfo {
+	dataDir: string;
+	defaultDir: string;
+	isCustom: boolean;
+	available: boolean; // false when custom dataDir does not exist / is unmounted
+	envOverride: boolean; // true if LITECHAT_DATA_ROOT / LITECHAT_CONFIG / LITECHAT_DATA_DIR is controlling paths
+	pickerSupported: boolean;
+	stats: {
+		conversationCount: number;
+		folderCount: number;
+	};
+}
+
+export interface StorageInspectResult {
+	resolvedPath: string;
+	valid: boolean;
+	reason?: string; // user-facing explanation when valid === false
+	sameAsCurrent: boolean;
+	nestedConflict: boolean;
+	exists: boolean;
+	canCreate: boolean;
+	writable: boolean;
+	existing: {
+		hasConfig: boolean;
+		hasFolders: boolean;
+		conversationCount: number;
+	};
 }
 
 // Re-derivable per-model data (from /models + on-demand probes). Persisted in a

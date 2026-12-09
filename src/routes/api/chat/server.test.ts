@@ -79,6 +79,8 @@ beforeAll(() => {
 afterAll(() => {
 	rmSync(configPath, { force: true });
 	rmSync(configPath.replace(/\.json$/, '.model-cache.json'), { force: true });
+	rmSync(configPath.replace(/\.json$/, '.secrets.enc'), { force: true });
+	rmSync(configPath.replace(/\.json$/, '.secrets.key'), { force: true });
 	// Only this suite's fixtures — the dir is shared with the user's real chats.
 	rmSync(convPath, { force: true });
 	rmSync(path.join(process.cwd(), 'data', 'conversations', 'chat-test'), { recursive: true, force: true }); // attachment bytes

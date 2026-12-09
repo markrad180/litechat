@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { fade } from 'svelte/transition';
-	import { onMount, untrack } from 'svelte';
+	import { onMount, tick, untrack } from 'svelte';
 	import { replaceState } from '$app/navigation';
 	import ConversationList from './components/ConversationList.svelte';
 	import Message from './components/Message.svelte';
@@ -13,17 +13,22 @@
 	import ReasoningPicker from './components/ReasoningPicker.svelte';
 	import { page } from '$app/state';
 	import { api } from '#lib/api.js';
+	import { extractPastedFiles } from '#lib/clipboard.js';
+	import { applyActiveVersion } from '#lib/tailors.js';
 	import { getTheme, setTheme } from '#lib/theme.svelte.js';
+	import { setAccent } from '#lib/accent.svelte.js';
 	import { workingContext } from '#lib/models.js';
 	import type {
 		AttachmentMeta,
 		AppConfig,
 		Conversation,
 		ConversationMeta,
+		Folder,
 		PendingAttachment,
 		ReasoningLevel,
 		Message as ChatMessage,
-		ServerConfig
+		ServerConfig,
+		StorageInfo
 	} from '#lib/types.js';
 
 	interface LiveTool {
@@ -36,6 +41,7 @@
 	// load() (+page.ts) fetched the config and applied theme/accent pre-render.
 	// Every config mutation assigns the server's fresh (stripped) response here, so
 	// the client never runs a divergent copy.
+	let storage = $state<StorageInfo | null>(page.data.storage ?? null);
 	let config = $state<AppConfig | null>(page.data.config ?? null);
 	// The active server is what the app talks to; capability records live on it.
 	// (client-side find: #lib/config pulls in node:fs, so it can't be imported here)
@@ -49,8 +55,29 @@
 
 	let model = $state('');
 	let conversations = $state<ConversationMeta[]>([]);
+	let folders = $state<Folder[]>([]);
+	let starredOnly = $state(false);
+	let searchQuery = $state('');
+	let draftFolderId = $state<string | null>(null);
+	let searchJump = $state<{ index: number; terms: string[]; fading: boolean } | null>(null);
+	let jumpScrollOrigin: number | null = null;
+	let jumpArmed = false;
+	let jumpFadeTimer: ReturnType<typeof setTimeout> | null = null;
+	let versionSlack = $state(0);
 	let active = $state<Conversation | null>(null);
 	let streaming = $state(false);
+	let tailoring = $state<{
+		convId: string;
+		messageIndex: number;
+		label: string;
+		liveText: string;
+		liveReasoning: string;
+	} | null>(null);
+	const busy = $derived(streaming || tailoring !== null);
+	let externalUpdateNote = $state(false);
+	let recoveryPath = $state('');
+	let recoveryError = $state('');
+	let recoveryBusy = $state(false);
 	let aborter: AbortController | null = null; // in-flight turn; stop() aborts it
 	let sentText = $state(''); // the user's just-sent message, shown before the server round-trip
 	let trimmedNote = $state(''); // transient note (context-trim events, model swaps: orphaned-chat or mid-conversation); cleared on the next send
@@ -70,6 +97,7 @@
 	let dragDepth = $state(0); // dragenter/leave pairs; >0 = a file drag is over the app
 	const dragging = $derived(dragDepth > 0);
 	let pendingDelete = $state<string | null>(null);
+	let pendingDeleteFolder = $state<Folder | null>(null);
 	let pendingShutdown = $state(false);
 	let shutdownState = $state<'off' | 'stopping' | 'stopped'>('off');
 	let chatEl: HTMLDivElement | null = $state(null);
@@ -82,7 +110,13 @@
 	// File drag over the app: counter balances enter/leave pairs across children,
 	// so the overlay shows without flicker; only real file drags trigger it.
 	function dragEnter(e: DragEvent) {
-		if (e.dataTransfer?.types.includes('Files')) dragDepth++;
+		if (
+			e.dataTransfer?.types.includes('Files') &&
+			!e.dataTransfer.types.includes('application/x-litechat-conv') &&
+			!e.dataTransfer.types.includes('application/x-litechat-folder')
+		) {
+			dragDepth++;
+		}
 	}
 
 	function dragLeave() {
@@ -295,6 +329,10 @@
 		conversations = await api<ConversationMeta[]>('/api/conversations');
 	}
 
+	async function refreshFolders() {
+		folders = await api<Folder[]>('/api/folders');
+	}
+
 	// The open conversation lives in the URL hash — the browser persists it across
 	// refreshes, so a reload lands back where you were. SvelteKit's replaceState
 	// (not raw history) keeps its router in sync; hash-only, so no route load.
@@ -304,9 +342,47 @@
 		replaceState(url, {});
 	}
 
-	async function openConversation(id: string) {
-		if (streaming) return;
+	function clearSearchJump() {
+		if (jumpFadeTimer) clearTimeout(jumpFadeTimer);
+		jumpFadeTimer = null;
+		jumpArmed = false;
+		jumpScrollOrigin = null;
+		searchJump = null;
+	}
+
+	function armSearchJumpFade() {
+		if (!searchJump || searchJump.fading || jumpArmed) return;
+		jumpScrollOrigin = chatEl?.scrollTop ?? 0;
+		jumpArmed = true;
+	}
+
+	function scrollToMessage(index: number, terms: string[] = []) {
+		clearSearchJump();
+		searchJump = { index, terms, fading: false };
+		void tick().then(() => {
+			requestAnimationFrame(() => {
+				const mark = chatEl?.querySelector(`[data-msg-index="${index}"] .search-jump-mark`) as HTMLElement | null;
+				const msgEl = chatEl?.querySelector(`[data-msg-index="${index}"]`) as HTMLElement | null;
+				const target = mark ?? msgEl;
+				if (!target) return;
+				const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+				target.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'center' });
+			});
+		});
+	}
+
+	async function openConversation(id: string, targetMessageIndex?: number, terms?: string[]) {
+		if (busy) return;
+		if (active?.id === id) {
+			if (targetMessageIndex !== undefined) scrollToMessage(targetMessageIndex, terms ?? []);
+			return;
+		}
+		clearSearchJump();
+		if (targetMessageIndex !== undefined) {
+			searchJump = { index: targetMessageIndex, terms: terms ?? [], fading: false };
+		}
 		active = await api<Conversation>(`/api/conversations/${id}`);
+		externalUpdateNote = false;
 		setHash(id);
 		trimmedNote = '';
 		webOn = active.webTools ?? true;
@@ -334,17 +410,24 @@
 	// Materialize the record — the first message (or attachment) creates the
 	// conversation; the sidebar never lists chats with zero messages.
 	async function createConversation() {
+		const folderId = draftFolderId;
+		draftFolderId = null;
 		active = await api<Conversation>('/api/conversations', {
 			method: 'POST',
-			body: JSON.stringify({ model: model || undefined, webTools: webOn, reasoning: reasoningLevel })
+			body: JSON.stringify({
+				model: model || undefined,
+				webTools: webOn,
+				reasoning: reasoningLevel,
+				...(folderId ? { folderId } : {})
+			})
 		});
 		setHash(active.id);
 		await refreshList();
 	}
 
 	// "New chat" = a blank slate, not a record: no POST, no sidebar row.
-	async function newConversation() {
-		if (streaming) return;
+	async function newConversation(folderId: string | null = null) {
+		if (busy) return;
 		// Staged chips point at bytes in the current conversation — delete them
 		// so they don't linger (attachmentsFor() would silently drop them anyway).
 		for (const p of pending) {
@@ -352,10 +435,13 @@
 		}
 		pending = [];
 		active = null;
+		draftFolderId = folderId ?? null;
+		externalUpdateNote = false;
 		setHash(null);
 	}
 
 	function deleteConversation(id: string) {
+		if (busy) return;
 		pendingDelete = id;
 	}
 
@@ -371,11 +457,98 @@
 		await refreshList();
 	}
 
+	async function patchConvMeta(id: string, patch: { pinned?: boolean; starred?: boolean; title?: string; folderId?: string | null }) {
+		if (busy) return;
+		try {
+			const updated = await api<Conversation>(`/api/conversations/${id}`, {
+				method: 'PUT',
+				body: JSON.stringify({ ...patch, touch: false })
+			});
+			if (active?.id === id) {
+				active = {
+					...active,
+					...(patch.title !== undefined ? { title: updated.title } : {}),
+					...(patch.pinned !== undefined ? { pinned: updated.pinned } : {}),
+					...(patch.starred !== undefined ? { starred: updated.starred } : {}),
+					...(patch.folderId !== undefined ? { folderId: updated.folderId } : {})
+				};
+			}
+			await refreshList();
+		} catch (e) {
+			error = e instanceof Error ? e.message : String(e);
+		}
+	}
+
+	async function createFolderAction(name: string, parentId: string | null) {
+		if (busy) return;
+		try {
+			await api<Folder>('/api/folders', {
+				method: 'POST',
+				body: JSON.stringify({ name, parentId })
+			});
+			await refreshFolders();
+		} catch (e) {
+			error = e instanceof Error ? e.message : String(e);
+		}
+	}
+
+	async function renameFolderAction(id: string, name: string) {
+		if (busy) return;
+		try {
+			await api<Folder>(`/api/folders/${id}`, {
+				method: 'PUT',
+				body: JSON.stringify({ name })
+			});
+			await refreshFolders();
+		} catch (e) {
+			error = e instanceof Error ? e.message : String(e);
+		}
+	}
+
+	function toggleFolderAction(id: string, collapsed: boolean) {
+		folders = folders.map((f) => (f.id === id ? { ...f, collapsed } : f));
+		void api<Folder>(`/api/folders/${id}`, {
+			method: 'PUT',
+			body: JSON.stringify({ collapsed })
+		}).catch(() => void refreshFolders());
+	}
+
+	async function moveFolderAction(id: string, parentId: string | null) {
+		if (busy) return;
+		try {
+			await api<Folder>(`/api/folders/${id}`, {
+				method: 'PUT',
+				body: JSON.stringify({ parentId })
+			});
+			await refreshFolders();
+		} catch (e) {
+			error = e instanceof Error ? e.message : String(e);
+		}
+	}
+
+	async function confirmDeleteFolder() {
+		if (!pendingDeleteFolder) return;
+		const target = pendingDeleteFolder;
+		pendingDeleteFolder = null;
+		try {
+			const res = await api<{ ok: true; reparentedTo: string | null }>(`/api/folders/${target.id}`, {
+				method: 'DELETE'
+			});
+			if (active?.folderId === target.id) {
+				active = { ...active, folderId: res.reparentedTo };
+			}
+			await Promise.all([refreshFolders(), refreshList()]);
+		} catch (e) {
+			error = e instanceof Error ? e.message : String(e);
+		}
+	}
+
 	$effect(() => {
-		if (!pendingDelete && !pendingShutdown) return;
+		if (!pendingDelete && !pendingDeleteFolder && !pendingShutdown) return;
 		const onKey = (e: KeyboardEvent) => {
 			if (e.key === 'Escape') {
 				pendingDelete = null;
+				pendingDeleteFolder = null;
 				pendingShutdown = false;
 			}
 		};
@@ -468,10 +641,33 @@
 		}
 	}
 
+	async function readSse(
+		body: ReadableStream<Uint8Array>,
+		onEvent: (event: string, payload: Record<string, unknown>) => void
+	) {
+		const reader = body.getReader();
+		const decoder = new TextDecoder();
+		let buffer = '';
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			buffer += decoder.decode(value, { stream: true });
+			const frames = buffer.split('\n\n');
+			buffer = frames.pop() ?? '';
+			for (const frame of frames) {
+				const m = frame.match(/^event: (\w+)\ndata: (.+)$/s);
+				if (!m) continue;
+				const [, event, data] = m;
+				onEvent(event, JSON.parse(data) as Record<string, unknown>);
+			}
+		}
+	}
+
 	async function send(text: string) {
-		if (streaming) return;
+		if (busy) return;
 		if (!active) await createConversation();
 		if (!active) return;
+		versionSlack = 0;
 		error = '';
 		trimmedNote = '';
 		liveText = '';
@@ -502,37 +698,23 @@
 				const hint = hadImages ? ` — “${model}” may not support images (the attached image was rejected)` : '';
 				throw new Error(`${res.status}${body ? ` ${body}` : ''}${hint}`);
 			}
-			const reader = res.body!.getReader();
-			const decoder = new TextDecoder();
-			let buffer = '';
-			for (;;) {
-				const { done, value } = await reader.read();
-				if (done) break;
-				buffer += decoder.decode(value, { stream: true });
-				const frames = buffer.split('\n\n');
-				buffer = frames.pop() ?? '';
-				for (const frame of frames) {
-					const m = frame.match(/^event: (\w+)\ndata: (.+)$/s);
-					if (!m) continue;
-					const [, event, data] = m;
-					const payload = JSON.parse(data);
-					if (event === 'token') liveText += payload.content;
-					else if (event === 'reasoning') liveReasoning += payload.content;
-					else if (event === 'tool_call') liveTools = [...liveTools, payload as LiveTool];
-					else if (event === 'tool_result')
-						liveTools = liveTools.map((t) =>
-							t.id === payload.id ? { ...t, summary: payload.summary } : t
-						);
-					else if (event === 'context') {
-						const notes: string[] = [];
-						if (payload.trimmed)
-							notes.push(`Trimmed ${payload.trimmed} older message${payload.trimmed === 1 ? '' : 's'} to fit the context window`);
-						if (payload.docsTruncated) notes.push('Attached documents were truncated to fit the context window');
-						trimmedNote = notes.join(' · ');
-					}
-					else if (event === 'error') error = payload.message;
-				}
-			}
+			await readSse(res.body!, (event, payload) => {
+				if (event === 'token') liveText += String(payload.content ?? '');
+				else if (event === 'reasoning') liveReasoning += String(payload.content ?? '');
+				else if (event === 'tool_call') liveTools = [...liveTools, payload as unknown as LiveTool];
+				else if (event === 'tool_result')
+					liveTools = liveTools.map((t) =>
+						t.id === payload.id ? { ...t, summary: String(payload.summary ?? '') } : t
+					);
+				else if (event === 'context') {
+					const notes: string[] = [];
+					const trimmed = Number(payload.trimmed ?? 0);
+					if (trimmed)
+						notes.push(`Trimmed ${trimmed} older message${trimmed === 1 ? '' : 's'} to fit the context window`);
+					if (payload.docsTruncated) notes.push('Attached documents were truncated to fit the context window');
+					trimmedNote = notes.join(' · ');
+				} else if (event === 'error') error = String(payload.message ?? 'Error');
+			});
 			await finalize(text);
 		} catch (e) {
 			if (e instanceof DOMException && e.name === 'AbortError') {
@@ -576,6 +758,161 @@
 
 	function stop() {
 		aborter?.abort();
+	}
+
+	async function tailorMessage(
+		messageIndex: number,
+		opts: { presetId?: string; label: string; customInstruction?: string }
+	) {
+		if (busy || !active || !model) return;
+		const convId = active.id;
+		error = '';
+		tailoring = {
+			convId,
+			messageIndex,
+			label: opts.label,
+			liveText: '',
+			liveReasoning: ''
+		};
+		const ac = new AbortController();
+		aborter = ac;
+		try {
+			const res = await fetch('/api/chat/tailor', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({
+					conversationId: convId,
+					messageIndex,
+					model,
+					...(opts.presetId ? { presetId: opts.presetId } : {}),
+					...(opts.customInstruction ? { customInstruction: opts.customInstruction } : {}),
+					reasoning: reasoningLevel
+				}),
+				signal: ac.signal
+			});
+			if (!res.ok) {
+				const data = (await res.json().catch(() => null)) as { error?: string } | null;
+				throw new Error(data?.error ?? `Tailor failed (${res.status})`);
+			}
+			await readSse(res.body!, (event, payload) => {
+				if (!tailoring) return;
+				if (event === 'token') tailoring = { ...tailoring, liveText: tailoring.liveText + String(payload.content ?? '') };
+				else if (event === 'reasoning')
+					tailoring = { ...tailoring, liveReasoning: tailoring.liveReasoning + String(payload.content ?? '') };
+				else if (event === 'error') error = String(payload.message ?? 'Tailor error');
+			});
+			const fresh = await api<Conversation>(`/api/conversations/${convId}`);
+			if (active?.id === convId) active = fresh;
+			void refreshConfig();
+		} catch (e) {
+			if (e instanceof DOMException && e.name === 'AbortError') {
+				const partial = tailoring?.liveText ?? '';
+				if (partial.trim().length > 0 && active?.id === convId) {
+					const target = active.messages[messageIndex];
+					if (target && target.role === 'assistant') {
+						const existingVersions =
+							Array.isArray(target.versions) && target.versions.length > 0
+								? [...target.versions]
+								: [
+										{
+											content: typeof target.content === 'string' ? target.content : '',
+											label: 'Original',
+											...(target.reasoning ? { reasoning: target.reasoning } : {}),
+											...(target.reasoningLevel ? { reasoningLevel: target.reasoningLevel } : {}),
+											...(target.stats ? { stats: target.stats } : {}),
+											...(active.lastModel ? { model: active.lastModel } : {}),
+											createdAt: active.updatedAt
+										}
+									];
+						const nextVersions = [
+							...existingVersions,
+							{
+								content: partial,
+								label: opts.label,
+								...(opts.presetId ? { presetId: opts.presetId } : {}),
+								...(opts.customInstruction ? { customInstruction: opts.customInstruction } : {}),
+								model,
+								...(tailoring?.liveReasoning ? { reasoning: tailoring.liveReasoning } : {}),
+								createdAt: Date.now()
+							}
+						];
+						const updatedMsg: ChatMessage = {
+							...target,
+							versions: nextVersions,
+							activeVersion: nextVersions.length - 1
+						};
+						applyActiveVersion(updatedMsg);
+						active = {
+							...active,
+							messages: active.messages.map((m, idx) => (idx === messageIndex ? updatedMsg : m))
+						};
+					}
+				}
+			} else {
+				error = e instanceof Error ? e.message : String(e);
+				void refreshConfig();
+			}
+		} finally {
+			aborter = null;
+			tailoring = null;
+		}
+	}
+
+	async function anchorVersionAction(messageIndex: number, fn: () => Promise<Conversation>) {
+		const statsBefore = chatEl?.querySelector(`[data-msg-index="${messageIndex}"] .msg-stats`) as HTMLElement | null;
+		const beforeTop = statsBefore?.getBoundingClientRect().top ?? null;
+		const updated = await fn();
+		active = updated;
+		await tick();
+		if (chatEl && beforeTop !== null) {
+			const statsAfter = chatEl.querySelector(`[data-msg-index="${messageIndex}"] .msg-stats`) as HTMLElement | null;
+			if (statsAfter) {
+				const delta = statsAfter.getBoundingClientRect().top - beforeTop;
+				if (delta !== 0) {
+					const targetScroll = chatEl.scrollTop + delta;
+					const maxScroll = Math.max(0, chatEl.scrollHeight - chatEl.clientHeight);
+					if (targetScroll > maxScroll) {
+						versionSlack += targetScroll - maxScroll;
+						await tick();
+					}
+					chatEl.scrollTop = targetScroll;
+					// Trim excess slack if the version grew back taller
+					if (versionSlack > 0 && delta > 0) {
+						const trim = Math.min(versionSlack, delta);
+						versionSlack -= trim;
+					}
+				}
+			}
+		}
+	}
+
+	async function switchVersion(messageIndex: number, activeVersion: number) {
+		if (busy || !active) return;
+		const convId = active.id;
+		try {
+			await anchorVersionAction(messageIndex, () =>
+				api<Conversation>(`/api/conversations/${convId}/messages/${messageIndex}/version`, {
+					method: 'PUT',
+					body: JSON.stringify({ activeVersion })
+				})
+			);
+		} catch (e) {
+			error = e instanceof Error ? e.message : String(e);
+		}
+	}
+
+	async function deleteVersion(messageIndex: number, versionIndex: number) {
+		if (busy || !active) return;
+		const convId = active.id;
+		try {
+			await anchorVersionAction(messageIndex, () =>
+				api<Conversation>(`/api/conversations/${convId}/messages/${messageIndex}/version?v=${versionIndex}`, {
+					method: 'DELETE'
+				})
+			);
+		} catch (e) {
+			error = e instanceof Error ? e.message : String(e);
+		}
 	}
 
 	// The server records capability evidence mid-turn (a successful image turn
@@ -628,15 +965,17 @@
 	// thinking — merge them into a single message so it renders as one thinking block.
 	// Tool results come from toolResultsFor's global map, so merged pills still resolve.
 	const renderItems = $derived.by(() => {
-		const items: { key: string; msg: ChatMessage }[] = [];
+		const items: { key: string; msg: ChatMessage; messageIndex: number | null }[] = [];
+		const list = active?.messages ?? [];
 		let group: ChatMessage | null = null;
 		const flush = () => {
 			if (group) {
-				items.push({ key: `group-${items.length}`, msg: group });
+				items.push({ key: `group-${items.length}`, msg: group, messageIndex: null });
 				group = null;
 			}
 		};
-		for (const m of active?.messages ?? []) {
+		for (let i = 0; i < list.length; i++) {
+			const m = list[i];
 			if (m.role === 'tool') continue;
 			if (m.role === 'assistant' && !m.content) {
 				if (!group) group = { role: 'assistant', content: '' };
@@ -647,14 +986,14 @@
 				continue;
 			}
 			flush();
-			items.push({ key: `${m.role}-${items.length}`, msg: m });
+			items.push({ key: `${m.role}-${i}`, msg: m, messageIndex: i });
 		}
 		flush();
 		return items;
 	});
 
 	const enterApp = async () => {
-		await refreshList();
+		await Promise.all([refreshList(), refreshFolders()]);
 		// Restore the conversation that was open before the refresh (URL hash).
 		// A stale hash (conversation since deleted) falls through to a fresh chat.
 		const id = location.hash.slice(1);
@@ -686,7 +1025,18 @@
 	const activeId = $derived(active?.id ?? '');
 	let chatPinned = $state(true);
 	function onChatScroll() {
-		if (chatEl) chatPinned = chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight < 8;
+		if (!chatEl) return;
+		chatPinned = chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight < 8;
+		if (searchJump && !searchJump.fading && jumpArmed) {
+			if (jumpScrollOrigin === null) jumpScrollOrigin = chatEl.scrollTop;
+			if (Math.abs(chatEl.scrollTop - jumpScrollOrigin) > 36) {
+				searchJump = { ...searchJump, fading: true };
+				if (jumpFadeTimer) clearTimeout(jumpFadeTimer);
+				jumpFadeTimer = setTimeout(() => {
+					clearSearchJump();
+				}, 650);
+			}
+		}
 	}
 	// The Latest chip's way back: real scroll events flip chatPinned as the smooth
 	// glide reaches the bottom (the follow effect snaps the last few px). Lazy
@@ -706,7 +1056,22 @@
 		}, { once: true });
 	}
 	$effect(() => {
-		void activeId; // conversation switch → always land at the bottom
+		void activeId; // conversation switch → jump to target message or land at the bottom
+		versionSlack = 0;
+		const jump = untrack(() => searchJump);
+		if (jump !== null) {
+			void tick().then(() => {
+				requestAnimationFrame(() => {
+					const mark = chatEl?.querySelector(`[data-msg-index="${jump.index}"] .search-jump-mark`) as HTMLElement | null;
+					const msgEl = chatEl?.querySelector(`[data-msg-index="${jump.index}"]`) as HTMLElement | null;
+					const target = mark ?? msgEl;
+					if (!target) return;
+					const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+					target.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'center' });
+				});
+			});
+			return;
+		}
 		if (chatEl) {
 			chatEl.scrollTop = chatEl.scrollHeight;
 			chatPinned = true;
@@ -720,6 +1085,8 @@
 		void sentText;
 		void liveText;
 		void liveReasoning;
+		// Do not hijack scroll when jumping to a search hit
+		if (untrack(() => searchJump !== null) && !force) return;
 		// untrack: scrolling back into the bottom 8px flips chatPinned — a reactive
 		// read would re-run this effect and hard-snap scrollTop, clipping the last
 		// few px of a smooth glide (the tiny jump). Only content changes scroll.
@@ -736,18 +1103,279 @@
 	const working = $derived(activeSrv ? workingContext(activeSrv, model, config?.contextReserve) : null);
 	const contextPct = $derived(activeSrv && lastPrompt && working ? lastPrompt / working : 0);
 
+	async function refreshStorageInfo() {
+		try {
+			storage = await api<StorageInfo>('/api/storage');
+		} catch {
+			/* ignore */
+		}
+	}
+
+	async function refreshModelCacheIfEmpty(srv: ServerConfig | null) {
+		if (!srv || srv.models.length > 0 || !config) return;
+		try {
+			const res = await fetch('/api/servers/validate', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ baseUrl: srv.baseUrl, serverId: srv.id })
+			});
+			if (!res.ok) return;
+			const data = (await res.json()) as {
+				models?: string[];
+				modelContext?: Record<string, number>;
+				vision?: Record<string, boolean>;
+			};
+			if (!Array.isArray(data.models) || !data.models.length || !config) return;
+			const updatedServers = config.servers.map((s) =>
+				s.id === srv.id
+					? {
+							...s,
+							models: data.models!,
+							...(data.modelContext ? { modelContext: data.modelContext } : {}),
+							...(data.vision ? { vision: data.vision } : {})
+						}
+					: s
+			);
+			const freshCfg = await api<AppConfig>('/api/config', {
+				method: 'PUT',
+				body: JSON.stringify({ servers: updatedServers })
+			});
+			config = freshCfg;
+			const updatedSrv = freshCfg.servers.find((s) => s.id === freshCfg.activeServerId) ?? null;
+			model = seedModel(updatedSrv);
+			if (model) void probeModel(model);
+		} catch {
+			// offline — ignore
+		}
+	}
+
+	async function onStorageSwitched(res: { storage: StorageInfo; config: AppConfig | null }) {
+		storage = res.storage;
+		config = res.config;
+		if (res.config) {
+			setTheme(res.config.theme === 'dark' ? 'dark' : 'light');
+			setAccent(res.config.accent ?? '');
+			if (
+				typeof res.config.sidebarWidth === 'number' &&
+				res.config.sidebarWidth >= 180 &&
+				res.config.sidebarWidth <= 480
+			) {
+				sidebarW = res.config.sidebarWidth;
+			}
+		}
+		active = null;
+		pending = [];
+		trimmedNote = '';
+		error = '';
+		externalUpdateNote = false;
+		starredOnly = false;
+		searchQuery = '';
+		draftFolderId = null;
+		setHash(null);
+		if (res.storage.available && res.config) {
+			const srv = res.config.servers.find((s) => s.id === res.config!.activeServerId) ?? null;
+			model = seedModel(srv);
+			if (srv) {
+				await Promise.all([refreshList().catch(() => {}), refreshFolders().catch(() => {})]);
+				if (srv.models.length === 0) void refreshModelCacheIfEmpty(srv);
+				else if (model) void probeModel(model);
+			}
+		}
+	}
+
+	async function retryStorage() {
+		recoveryBusy = true;
+		recoveryError = '';
+		try {
+			const s = await api<StorageInfo>('/api/storage');
+			storage = s;
+			if (s.available) {
+				const cfg = await api<AppConfig>('/api/config');
+				await onStorageSwitched({ storage: s, config: cfg });
+			} else {
+				recoveryError = 'Folder is still unavailable.';
+			}
+		} catch (e) {
+			recoveryError = e instanceof Error ? e.message : String(e);
+		} finally {
+			recoveryBusy = false;
+		}
+	}
+
+	async function recoveryBrowse() {
+		if (recoveryBusy) return;
+		recoveryBusy = true;
+		recoveryError = '';
+		try {
+			const res = await api<{ path?: string; cancelled: boolean }>('/api/storage/pick', { method: 'POST' });
+			if (!res.cancelled && res.path) recoveryPath = res.path;
+		} catch (e) {
+			recoveryError = e instanceof Error ? e.message : String(e);
+		} finally {
+			recoveryBusy = false;
+		}
+	}
+
+	async function recoveryUseFolder() {
+		const trimmed = recoveryPath.trim();
+		if (!trimmed || recoveryBusy) return;
+		recoveryBusy = true;
+		recoveryError = '';
+		try {
+			const inspected = await api<{ valid: boolean; exists: boolean; reason?: string }>('/api/storage/inspect', {
+				method: 'POST',
+				body: JSON.stringify({ path: trimmed })
+			});
+			if (!inspected.valid) {
+				recoveryError = inspected.reason ?? 'Invalid folder';
+				return;
+			}
+			const mode = inspected.exists ? 'use-existing' : 'fresh';
+			const res = await api<{ storage: StorageInfo; config: AppConfig | null }>('/api/storage/switch', {
+				method: 'POST',
+				body: JSON.stringify({ path: trimmed, mode })
+			});
+			recoveryPath = '';
+			await onStorageSwitched(res);
+		} catch (e) {
+			recoveryError = e instanceof Error ? e.message : String(e);
+		} finally {
+			recoveryBusy = false;
+		}
+	}
+
+	async function recoveryReset() {
+		if (recoveryBusy) return;
+		recoveryBusy = true;
+		recoveryError = '';
+		try {
+			const res = await api<{ storage: StorageInfo; config: AppConfig | null }>('/api/storage/switch', {
+				method: 'POST',
+				body: JSON.stringify({ mode: 'reset' })
+			});
+			await onStorageSwitched(res);
+		} catch (e) {
+			recoveryError = e instanceof Error ? e.message : String(e);
+		} finally {
+			recoveryBusy = false;
+		}
+	}
+
+	// Window-focus sync refresh (at most once every 5s)
+	let lastFocusRefresh = 0;
+	$effect(() => {
+		const onFocus = () => {
+			if (busy || needsServer || !storage?.available || showSettings || serversOpen) return;
+			const now = Date.now();
+			if (now - lastFocusRefresh < 5000) return;
+			lastFocusRefresh = now;
+			void (async () => {
+				try {
+					const [freshConvs, freshFolders] = await Promise.all([
+						api<ConversationMeta[]>('/api/conversations'),
+						api<Folder[]>('/api/folders')
+					]);
+					conversations = freshConvs;
+					folders = freshFolders;
+					if (active) {
+						const meta = freshConvs.find((c) => c.id === active!.id);
+						if (meta && meta.updatedAt > active.updatedAt) {
+							externalUpdateNote = true;
+						}
+					}
+				} catch {
+					/* ignore offline/transient focus errors */
+				}
+			})();
+		};
+		window.addEventListener('focus', onFocus);
+		return () => window.removeEventListener('focus', onFocus);
+	});
+
+	// Global paste handler for attaching files/images when focus is outside inputs
+	$effect(() => {
+		const onPaste = (e: ClipboardEvent) => {
+			if (
+				e.defaultPrevented ||
+				needsServer ||
+				!storage?.available ||
+				showSettings ||
+				serversOpen ||
+				aboutOpen ||
+				pendingDelete ||
+				pendingDeleteFolder ||
+				pendingShutdown ||
+				busy
+			)
+				return;
+			if ((e.target as HTMLElement | null)?.closest('input, textarea, [contenteditable="true"]')) return;
+			const files = extractPastedFiles(e.clipboardData);
+			if (!files.length) return;
+			e.preventDefault();
+			void attachFiles(files);
+		};
+		window.addEventListener('paste', onPaste);
+		return () => window.removeEventListener('paste', onPaste);
+	});
+
 	onMount(() => {
 		// Config arrived with the page data (load in +page.ts). The pill seeds from
 		// the active server's last pick (or its first model on a fresh server).
-		if (!needsServer) {
+		if (!needsServer && storage?.available !== false) {
 			model = seedModel(activeSrv);
-			void probeModel(model);
+			if (activeSrv && activeSrv.models.length === 0) {
+				void refreshModelCacheIfEmpty(activeSrv);
+			} else {
+				void probeModel(model);
+			}
 			void enterApp();
 		}
 	});
 </script>
 
-{#if needsServer}
+{#if storage && !storage.available}
+	<div class="onboard">
+		<div class="onboard-card recovery-card">
+			<h1>Data folder unavailable</h1>
+			<p class="sub">LiteChat couldn’t reach your configured data folder. If it’s on an external or cloud drive, make sure it’s mounted and retry.</p>
+			<code class="storage-path">{storage.dataDir}</code>
+			{#if recoveryError}
+				<div class="onboard-error">{recoveryError}</div>
+			{/if}
+			<div class="recovery-actions">
+				<button class="btn-primary" disabled={recoveryBusy} onclick={() => void retryStorage()}>
+					{recoveryBusy ? 'Checking…' : 'Retry'}
+				</button>
+				<button class="btn-ghost" disabled={recoveryBusy} onclick={() => void recoveryReset()}>
+					Reset to default
+				</button>
+			</div>
+			<div class="field">
+				Choose another folder
+				<div class="storage-input-row">
+					<input
+						type="text"
+						placeholder="/path/to/LiteChat"
+						bind:value={recoveryPath}
+						disabled={recoveryBusy}
+					/>
+					{#if storage.pickerSupported}
+						<button class="btn-ghost" type="button" disabled={recoveryBusy} onclick={() => void recoveryBrowse()}>
+							Browse…
+						</button>
+					{/if}
+				</div>
+			</div>
+			{#if recoveryPath.trim()}
+				<div class="onboard-actions">
+					<button class="btn-primary" disabled={recoveryBusy} onclick={() => void recoveryUseFolder()}>
+						Use this folder
+					</button>
+				</div>
+			{/if}
+		</div>
+	</div>
+{:else if needsServer}
 	<Servers required config={config ?? { servers: [], activeServerId: null }} onchange={onServersChanged} />
 {:else}
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -758,10 +1386,24 @@
 		<aside class="sidebar">
 			<ConversationList
 				conversations={conversations}
+				folders={folders}
 				activeId={active?.id}
+				busy={busy}
+				bind:starredOnly
+				bind:searchQuery
+				shortcutDisabled={showSettings || serversOpen || aboutOpen || Boolean(pendingDelete) || Boolean(pendingDeleteFolder) || pendingShutdown}
 				onselect={openConversation}
 				onnew={newConversation}
 				ondelete={deleteConversation}
+				onpin={(id, pinned) => void patchConvMeta(id, { pinned })}
+				onstar={(id, starred) => void patchConvMeta(id, { starred })}
+				onrenameconv={(id, title) => void patchConvMeta(id, { title })}
+				onmoveconv={(id, folderId) => void patchConvMeta(id, { folderId })}
+				oncreatefolder={createFolderAction}
+				onrenamefolder={renameFolderAction}
+				ontogglefolder={toggleFolderAction}
+				onmovefolder={(id, parentId) => void moveFolderAction(id, parentId)}
+				ondeletefolder={(f) => { if (!busy) pendingDeleteFolder = f; }}
 			/>
 			<div class="sidebar-footer">
 				<button
@@ -776,7 +1418,10 @@
 					class="icon-btn"
 					aria-label="Settings"
 					title="Settings"
-					onclick={() => (showSettings = true)}
+					onclick={() => {
+						void refreshStorageInfo();
+						showSettings = true;
+					}}
 				>
 					<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" /></svg>
 				</button>
@@ -799,16 +1444,30 @@
 			</div>
 		</aside>
 		<div class="resize-handle" aria-hidden="true" onpointerdown={startResize}></div>
-		<main class="main">
+		<main class="main" data-width={config?.threadWidth ?? 'fit'}>
 			{#if error}
 				<div class="error-banner">
 					<span>{error}</span>
 					<button onclick={() => (error = '')} aria-label="Dismiss">✕</button>
 				</div>
 			{/if}
+			{#if externalUpdateNote && active}
+				<div class="sync-banner">
+					<span>This chat was updated on disk</span>
+					<button class="btn-ghost small" onclick={() => active && void openConversation(active.id)}>Reload</button>
+					<button class="icon-btn" onclick={() => (externalUpdateNote = false)} aria-label="Dismiss">✕</button>
+				</div>
+			{/if}
 
-			<div class="chat-scroll" bind:this={chatEl} onscroll={onChatScroll}>
-				<div class="thread">
+			<div
+				class="chat-scroll"
+				bind:this={chatEl}
+				onscroll={onChatScroll}
+				onwheel={armSearchJumpFade}
+				ontouchstart={armSearchJumpFade}
+				onpointerdown={armSearchJumpFade}
+			>
+				<div class="thread" style:padding-bottom={versionSlack > 0 ? `${16 + versionSlack}px` : undefined}>
 					{#if (!active || active.messages.length === 0) && !sentText && !streaming}
 						<div class="empty-state">
 							<svg class="fox" viewBox="2000 800 2250 3500" aria-hidden="true">
@@ -826,11 +1485,40 @@
 						</div>
 					{:else}
 						{#each renderItems as item (item.key)}
+							{@const isTailoring = Boolean(
+								tailoring &&
+									tailoring.convId === active?.id &&
+									item.messageIndex !== null &&
+									tailoring.messageIndex === item.messageIndex
+							)}
 							<Message
-								message={item.msg}
+								message={isTailoring && tailoring
+									? { ...item.msg, content: tailoring.liveText, reasoning: tailoring.liveReasoning }
+									: item.msg}
+								messageIndex={item.messageIndex}
+								highlightTerms={item.messageIndex !== null && searchJump?.index === item.messageIndex
+									? searchJump.terms
+									: undefined}
+								highlightFading={Boolean(
+									item.messageIndex !== null && searchJump?.index === item.messageIndex && searchJump.fading
+								)}
+								live={isTailoring}
+								tailoringLabel={isTailoring && tailoring ? tailoring.label : undefined}
+								busy={busy}
+								customTailors={config?.customTailors ?? []}
 								results={toolResultsFor(item.msg)}
 								attachments={attachmentsFor(item.msg)}
 								onThumbClick={(a) => (lightbox = { url: a.url, name: a.name })}
+								ontailor={item.messageIndex !== null && item.msg.role === 'assistant'
+									? (opts) => void tailorMessage(item.messageIndex!, opts)
+									: undefined}
+								onversion={item.messageIndex !== null
+									? (idx) => void switchVersion(item.messageIndex!, idx)
+									: undefined}
+								ondeleteversion={item.messageIndex !== null
+									? (idx) => void deleteVersion(item.messageIndex!, idx)
+									: undefined}
+								onstop={isTailoring ? stop : undefined}
 							/>
 						{/each}
 						{#if sentText}
@@ -909,6 +1597,7 @@
 					</div>
 					<Composer
 						onsubmit={send}
+						disabled={tailoring !== null}
 						streaming={streaming}
 						onstop={stop}
 						placeholder="Message · Enter to send · Shift+Enter for a new line"
@@ -934,11 +1623,26 @@
 			doesn't close both layers at once. -->
 		<Settings
 			config={config}
+			storage={storage}
+			busy={busy}
 			onmanage={() => {
 				showSettings = false;
 				serversOpen = true;
 			}}
 			onsaved={onConfigSaved}
+			onstorageswitched={(res) => void onStorageSwitched(res)}
+			onstoragecleared={(nextStorage) => {
+				storage = nextStorage;
+				active = null;
+				conversations = [];
+				folders = [];
+				pending = [];
+				searchQuery = '';
+				starredOnly = false;
+				trimmedNote = '';
+				externalUpdateNote = false;
+				setHash(null);
+			}}
 			onclose={() => (showSettings = false)}
 		/>
 	{/if}
@@ -962,6 +1666,22 @@
 			<div class="confirm-actions">
 				<button class="btn-ghost" onclick={() => (pendingDelete = null)}>Cancel</button>
 				<button class="btn-danger" onclick={() => void confirmDelete()}>Delete</button>
+			</div>
+		</div>
+	</div>
+{/if}
+{#if pendingDeleteFolder}
+	<!-- svelte-ignore a11y_no_static_element_interactions -->
+	<!-- svelte-ignore a11y_click_events_have_key_events -->
+	<div class="modal-overlay" onclick={() => (pendingDeleteFolder = null)}>
+		<!-- svelte-ignore a11y_interactive_supports_focus -->
+		<!-- svelte-ignore a11y_click_events_have_key_events -->
+		<div class="confirm-modal" role="dialog" aria-label="Delete folder" onclick={(e) => e.stopPropagation()}>
+			<h2>Delete folder ‘{pendingDeleteFolder.name}’?</h2>
+			<p>Chats and subfolders inside will be moved up — nothing will be deleted.</p>
+			<div class="confirm-actions">
+				<button class="btn-ghost" onclick={() => (pendingDeleteFolder = null)}>Cancel</button>
+				<button class="btn-danger" onclick={() => void confirmDeleteFolder()}>Delete folder</button>
 			</div>
 		</div>
 	</div>

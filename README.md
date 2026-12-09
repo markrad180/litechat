@@ -1,10 +1,11 @@
 # LiteChat
 
-A locally hosted, GPT-like web chat for local LLM inference servers
-([llama.cpp](https://github.com/ggml-org/llama.cpp), [Ninfer](https://github.com/0xNIN/ninfer), or
-any OpenAI-compatible endpoint). Everything runs on your own machine — nothing is
-uploaded anywhere. The server streams responses to the browser and runs a small agent
-loop with three built-in tools: `web_search`, `web_fetch`, `calculator`.
+A locally hosted, GPT-like web chat for local and OpenAI-compatible LLM servers
+([llama.cpp](https://github.com/ggml-org/llama.cpp), [Ninfer](https://github.com/0xNIN/ninfer),
+OpenRouter, LiteLLM, or any OpenAI-compatible endpoint). Everything runs on your
+own machine — nothing is uploaded anywhere except to the server you configure.
+The server streams responses to the browser and runs a small agent loop with
+three built-in tools: `web_search`, `web_fetch`, and `calculator`.
 
 ## Get started (3 steps)
 
@@ -13,8 +14,8 @@ loop with three built-in tools: `web_search`, `web_fetch`, `calculator`.
 - **Node.js 20.19 or newer (22 LTS recommended)**
   - macOS: install [Homebrew](https://brew.sh) if you don't have it, then run `brew install node`
   - Linux: your distro's Node.js 22 package, or [nvm](https://github.com/nvm-sh/nvm)
-- **A local LLM server that is running** and exposes
-  `POST /v1/chat/completions` (with streaming and function calling) and `GET /v1/models`.
+- **An LLM server** that exposes `POST /v1/chat/completions` (with streaming and
+  function calling) and `GET /v1/models`.
 
 **2. Get the code:**
 
@@ -29,14 +30,16 @@ cd litechat
 - **Linux:** run `./start.sh` in a terminal.
 
 That's it. The script installs dependencies, starts the app, and opens
-[http://localhost:5173](http://localhost:5173) in your browser automatically.
-A terminal window stays open showing the server — that's normal; close it to stop the app.
+[http://localhost:5173](http://localhost:5173) automatically (on macOS with Chrome
+installed, it opens in a dedicated Chrome app window). A terminal window stays
+open showing the server — close it or use the in-app power button to stop the app.
 
 ### First launch
 
-The app onboards you: enter your LLM server's base URL
-(e.g. `http://localhost:8080/v1`), optionally an API key, then pick one of the
-models it fetches from the server (or type a name if the server has no `/models` endpoint).
+LiteChat guides you through adding a server: enter your server's base URL
+(e.g. `http://localhost:8080/v1`), optionally an API key, test the connection to
+discover models, and save. You can add and switch between multiple servers at any
+time from **Settings → Servers → Manage servers**.
 
 ## Updating
 
@@ -45,24 +48,38 @@ When a new version is pushed to the repo:
 - **macOS:** double-click **`Update LiteChat.app`**
 - **Linux:** `./update.sh`
 
-The script stops the running app, pulls the latest code, reinstalls
-dependencies, and restarts. Your conversations and settings are **never touched**
-(see below).
+The script stops any running server, pulls the latest code, and updates
+dependencies. Launch `LiteChat.app` (or `./start.sh`) afterward. Your
+conversations and settings are **never touched**.
 
 ## Your data
 
-Everything lives in `data/` next to the code, and is ignored by git — so
-updating (or re-cloning) never touches your chats:
+LiteChat splits your data into a **data folder** (syncable across machines) and
+**machine-local state** (never synced):
 
-- `data/config.json` — server URL, API key, model list
-- `data/conversations/` — one JSON file per conversation
-- `data/conversations/<id>/attachments/` — attached files (raw bytes + extracted text)
+**Data folder** (default `data/` next to the code, ignored by git; configurable
+to any local or cloud-synced folder such as Google Drive, OneDrive, or iCloud
+Drive in **Settings → Storage**):
 
-Delete the `data/` folder to start fresh.
+- `config.json` — server URLs, theme, accent, thread width, layout sizes, and custom tailors (no API keys)
+- `folders.json` — nested folder hierarchy and collapse state
+- `conversations/` — one JSON file per conversation
+- `conversations/<id>/attachments/` — attached files (raw bytes + extracted text caches)
+
+**Machine-local folder (`~/.litechat/`):**
+
+- `secrets.enc` & `.key` — server API keys encrypted at rest with AES-256-GCM (`0600`)
+- `storage.json` — pointer to your custom data folder (when configured)
+- `model-cache.json` — re-derivable per-server model lists, context windows, and capabilities
+- `chrome-profile/` — dedicated macOS Chrome app-window profile
+
+You can clear all chats, folders, and attachments from **Settings → Storage → Delete local storage…**
+(keeping server settings intact), or click the folder path to open it directly in
+Finder / Explorer.
 
 ## Technical / manual setup
 
-If you'd rather do it by hand:
+If you'd rather run it by hand:
 
 ```sh
 npm install
@@ -81,50 +98,72 @@ Windows: use Git Bash and the manual steps above.
 
 ## Security notes
 
-- Single-user app — there is no login. It relies on the dev server binding to
+- Single-user app — there is no login. It relies on the server binding to
   **localhost only**, so other devices on your network can't reach it.
-- Your API key is sent only to your own LLM server and is never shown in the browser.
+- Server API keys are encrypted locally with AES-256-GCM in `~/.litechat/secrets.enc`
+  (owner-only `0600` permissions on POSIX), are never written in plaintext to
+  `config.json`, and are never exposed to the browser. Existing plaintext keys
+  migrate automatically on first load.
+- External links in assistant responses open in a new tab with `rel="noopener noreferrer"`;
+  dangerous URL protocols (`javascript:`, `data:`, `vbscript:`) are blocked.
 - The `web_fetch` tool blocks localhost/private-IP URLs so fetched web content
   can't be used to probe your local network.
-- Keep the repo's `data/` folder private if you care about your chat history.
+- Keep your data folder private if you care about your chat history.
 
 ## Usage
 
-- Pick a model with the chip above the composer (cached list + free text).
-  Each conversation remembers its own model.
-- The **Web** chip (accent-colored when on) and the **Reasoning** select
-  (next to the model picker) toggle `web_search`/`web_fetch` and send
-  `reasoning_effort` per conversation; calculator is always on. The top level
-  shows as **Ultra** in the UI; the wire value is `xhigh`.
-- Chat. Tokens stream in live; background thinking streams into a collapsible
-  *Thinking · \<level\>* block above the reply, which follows the text as it
-  grows. With a level above Off the block shows whatever the model emits; with
-  Off no thinking block shows — and on models whose capability probe accepts
-  the `none` effort, Off sends `reasoning_effort: "none"` so the model stops
-  thinking altogether (on servers without that value it's hidden, not disabled).
-- Ask for arithmetic ("what's 6*7?") to see the calculator tool; ask it to
-  search the web to see `web_search` / `web_fetch` activity rows.
-- When the server reports token usage, a stealth stats row appears under the
-  reply: prefill speed, decode speed (t/s, K-scaled past 1000), and wall time
-  (m/s). Servers that ignore `stream_options` simply don't show it.
-- The moon/sun icon (sidebar bottom) toggles the light/dark theme.
-- Conversations persist to `data/conversations/<id>.json`; the sidebar lists,
-  creates, and deletes them.
+- **Models & tools:** pick a model with the chip above the composer (each
+  conversation remembers its own model). Toggle **Web** (`web_search`/`web_fetch`;
+  `calculator` is always on) and **Reasoning** (`Off`, `Low`, `Medium`, `High`,
+  `Ultra` / wire `xhigh`). The **Vision** pill lights up when an image is staged
+  on a vision-capable model.
+- **Streaming & soft-follow:** tokens stream live with collapsible *Thinking*
+  blocks. Scrolling up stops auto-follow so you can read freely; click the
+  floating **Latest** chip to glide back down. Press Stop mid-stream to keep
+  the partial reply.
+- **Attachments & clipboard paste:** attach documents (PDF, DOCX, XLSX, PPTX,
+  EPUB, ZIP, code, plain text) and images (PNG, JPG, WebP) via the paperclip
+  button, drag-and-drop anywhere in the window, or paste directly from the
+  clipboard (`⌘V` / `Ctrl+V`).
+- **Response tailoring:** click the pencil-in-square button under any assistant
+  response to rewrite it in place with 11 built-in presets (**Length**: Condense,
+  Expand, TL;DR, ELI5; **Format**: Paragraph, Bullet, Table, Action Items;
+  **Tone**: Humanize, Professional, Casual), a one-off instruction, or your own
+  saved custom tailors. Flip between versions (`‹ 1/N ›`) or delete tailored
+  versions while keeping the Original intact.
+- **Folders, pinning & starring:** organize chats into up to 5 levels of nested
+  folders via drag-and-drop or the `⋯` / right-click menu. Pin important chats to
+  the top of the sidebar, star chats, and filter to starred chats with the `★`
+  toggle.
+- **Chat search:** press `⌘K` / `Ctrl+K` (or click the sidebar search box) to
+  search titles and messages. Clicking a message hit jumps straight to the
+  matched word and keeps it highlighted until you scroll away. Right-click or
+  use `⋯` on search results to organize chats directly from search.
+- **Markdown & tables:** assistant replies render GFM markdown, syntax-highlighted
+  code blocks with copy buttons, and formatted frosted-glass tables.
+- **Theme & About:** toggle light/dark mode from the moon/sun icon at the bottom
+  of the sidebar; long-press the **LiteChat** logo for the About dialog.
 
-### Configuration
+### Settings
 
-- Edit settings in **Settings** (gear icon, bottom of the sidebar): a centered
-  modal with **Server** and **Visual** tabs. The Server tab edits name, base
-  URL, API key, "Fetch models", and the default model.
-  `PUT /api/config` merges partial updates; the API key is only sent to the
-  model server and is never exposed to the browser.
-- The **Visual** tab picks the app's accent color from a 15-color palette.
-  It's stored per browser (localStorage, like the theme) and applied
-  pre-hydration, so it persists across reloads with no flash.
+Click the gear icon at the bottom of the sidebar to open **Settings**:
+
+- **Servers:** open the multi-server manager (`Add`, `Test`, `Refresh`, switch
+  active server, delete) and configure the universal **Context reserve** (% of
+  context window kept free for output, default 11%).
+- **Visual:** pick the **Thread width** (**Narrow** 720px, **Fit** default
+  720px prose / 1040px tables & code, or **Wide** 1120px) and choose an accent
+  color from the 30-color palette.
+- **Tailors:** create, edit, and delete reusable custom response-tailoring
+  presets, and inspect the 11 built-in presets.
+- **Storage:** inspect and open your active data folder, switch to a custom
+  local or cloud-synced directory (`Copy`, `Move`, `Load existing`, `Start fresh`,
+  or `Reset to default`), or clear local chats and folders.
 
 ## Tests
 
 ```sh
-npm test          # unit tests: config/migration, models parsing, tools, stream accumulation (no LLM required)
-npm run check     # svelte-check
+npm test              # unit tests (Vitest — no LLM required)
+npm run check         # svelte-check & TypeScript
+npx playwright test   # end-to-end tests against a local mock server
 ```

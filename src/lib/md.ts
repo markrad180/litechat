@@ -6,6 +6,19 @@ const COPY_ICON =
 
 const md = new Marked({ gfm: true, breaks: true });
 
+function escapeAttr(s: string): string {
+	return s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function isSafeExternalUrl(href: string): boolean {
+	try {
+		const u = new URL(href);
+		return u.protocol === 'http:' || u.protocol === 'https:' || u.protocol === 'mailto:';
+	} catch {
+		return false;
+	}
+}
+
 md.use({
 	renderer: {
 		code(token) {
@@ -13,10 +26,25 @@ md.use({
 			const language = lang && hljs.getLanguage(lang) ? lang : 'plaintext';
 			const highlighted = hljs.highlight(text, { language }).value;
 			return `<pre class="code-block"><button class="copy-btn" type="button" aria-label="Copy code">${COPY_ICON}</button><code class="hljs language-${language}">${highlighted}</code></pre>\n`;
+		},
+		link(token) {
+			const label = this.parser.parseInline(token.tokens);
+			const href = (token.href ?? '').trim();
+			const titleAttr = token.title ? ` title="${escapeAttr(token.title)}"` : '';
+			if (href.startsWith('#')) {
+				return `<a href="${escapeAttr(href)}"${titleAttr}>${label}</a>`;
+			}
+			if (isSafeExternalUrl(href)) {
+				return `<a href="${escapeAttr(href)}" target="_blank" rel="noopener noreferrer"${titleAttr}>${label}</a>`;
+			}
+			return label; // blocks javascript:, vbscript:, data:, and malformed hrefs
 		}
 	}
 });
 
 export function renderMarkdown(source: string): string {
-	return md.parse(source ?? '') as string;
+	const html = md.parse(source ?? '') as string;
+	return html
+		.replace(/<table(\b[^>]*)>/g, '<div class="table-wrap"><table$1>')
+		.replace(/<\/table>/g, '</table></div>');
 }

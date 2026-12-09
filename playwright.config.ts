@@ -15,7 +15,7 @@ export default defineConfig({
 	},
 	webServer: {
 		command:
-			'LITECHAT_CONFIG=data/e2e-config.json LITECHAT_DATA_DIR=data/e2e-conversations npx vite dev --port 5199 --strictPort',
+			'LITECHAT_CONFIG=data/e2e-config.json LITECHAT_DATA_DIR=data/e2e-conversations LITECHAT_FOLDERS=data/e2e-folders.json LITECHAT_HOME=data/e2e-home npx vite dev --port 5199 --strictPort',
 		url: 'http://localhost:5199',
 		reuseExistingServer: true,
 		timeout: 60_000

@@ -1,7 +1,10 @@
 node_modules
 
-# Conversations
+# Conversations & local secrets
 /data
+*.secrets.enc
+*.secrets.key
+*.tmp-*
 
 # Output
 .output
@@ -10,6 +13,7 @@ node_modules
 .wrangler
 /.svelte-kit
 /build
+coverage/
 
 # Editor
 .vscode
@@ -17,6 +21,7 @@ node_modules
 # Tool artifacts
 .playwright-mcp
 .impeccable
+specs/
 
 # OS
 .DS_Store

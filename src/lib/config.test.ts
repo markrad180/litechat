@@ -18,6 +18,8 @@ beforeEach(() => {
 	rmSync(cfgPath(), { force: true });
 	rmSync(legacyPath(), { force: true });
 	rmSync(cachePath(), { force: true });
+	rmSync(cfgPath().replace(/\.json$/, '.secrets.enc'), { force: true });
+	rmSync(cfgPath().replace(/\.json$/, '.secrets.key'), { force: true });
 });
 afterAll(() => {
 	rmSync(dir, { recursive: true, force: true });

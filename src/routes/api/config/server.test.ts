@@ -27,6 +27,9 @@ beforeAll(() => {
 });
 afterAll(() => {
 	rmSync(configPath, { force: true });
+	rmSync(configPath.replace(/\.json$/, '.model-cache.json'), { force: true });
+	rmSync(configPath.replace(/\.json$/, '.secrets.enc'), { force: true });
+	rmSync(configPath.replace(/\.json$/, '.secrets.key'), { force: true });
 });
 
 describe('GET /api/config', () => {
@@ -58,19 +61,22 @@ describe('PUT /api/config', () => {
 		});
 		expect(res.status).toBe(200);
 		expect(((await res.json()).servers[0] as { apiKey?: string }).apiKey).toBeUndefined();
-		expect(readCfg().servers[0].apiKey).toBe('secret-a');
+		// API keys are encrypted locally in secrets.enc, never written in plaintext to config.json
+		expect(readCfg().servers[0].apiKey).toBeUndefined();
+		expect(loadConfig().servers[0].apiKey).toBe('secret-a');
 		// `models` is a re-derivable field split into the disposable cache file, so
 		// read it back through the merged view, not the raw main config.
 		expect(loadConfig().servers[0].models).toEqual(['m1']);
 	});
 
-	it('stores a new key for a new server id', async () => {
+	it('stores a new key for a new server id (encrypted at rest)', async () => {
 		const res = await put({
 			servers: [{ id: 'new', name: 'N', baseUrl: 'http://n/v1', apiKey: 'k', models: [] }],
 			activeServerId: 'new'
 		});
 		expect(res.status).toBe(200);
-		expect(readCfg().servers[0].apiKey).toBe('k');
+		expect(readCfg().servers[0].apiKey).toBeUndefined();
+		expect(loadConfig().servers[0].apiKey).toBe('k');
 	});
 
 	it('400s on a dangling activeServerId', async () => {
@@ -94,5 +100,41 @@ describe('PUT /api/config', () => {
 		expect((await put({ servers: [], activeServerId: null, sidebarWidth: 100 })).status).toBe(400);
 		expect((await put({ servers: [], activeServerId: null, composerHeight: -1 })).status).toBe(400);
 		expect((await put({ servers: [], activeServerId: null, theme: 'dark' })).status).toBe(200);
+	});
+
+	it('preserves optional fields on partial PUT', async () => {
+		const initial = await put({
+			servers: [],
+			activeServerId: null,
+			sidebarWidth: 320,
+			composerHeight: 140,
+			contextReserve: 0.2,
+			customTailors: [{ id: 'my-style', label: 'My Style', prompt: 'Rewrite nicely' }]
+		});
+		expect(initial.status).toBe(200);
+
+		// Partial theme-only update must NOT drop sidebarWidth, composerHeight, contextReserve, or customTailors
+		const patched = await put({ theme: 'light' });
+		expect(patched.status).toBe(200);
+		const body = await patched.json();
+		expect(body.theme).toBe('light');
+		expect(body.sidebarWidth).toBe(320);
+		expect(body.composerHeight).toBe(140);
+		expect(body.contextReserve).toBe(0.2);
+		expect(body.customTailors).toEqual([
+			{ id: 'my-style', label: 'My Style', prompt: 'Rewrite nicely', category: 'custom' }
+		]);
+	});
+
+	it('validates customTailors entries and rejects built-in id collisions', async () => {
+		expect(
+			(await put({ customTailors: [{ id: 'humanize', label: 'Dup', prompt: 'Nope' }] })).status
+		).toBe(400);
+		expect(
+			(await put({ customTailors: [{ id: 'x', label: '   ', prompt: 'Ok' }] })).status
+		).toBe(400);
+		expect(
+			(await put({ customTailors: [{ id: 'x', label: 'Ok', prompt: '' }] })).status
+		).toBe(400);
 	});
 });

@@ -51,6 +51,8 @@ beforeAll(() => {
 afterAll(() => {
 	rmSync(configPath, { force: true });
 	rmSync(configPath.replace(/\.json$/, '.model-cache.json'), { force: true });
+	rmSync(configPath.replace(/\.json$/, '.secrets.enc'), { force: true });
+	rmSync(configPath.replace(/\.json$/, '.secrets.key'), { force: true });
 	rmSync(convPath, { force: true });
 });
 

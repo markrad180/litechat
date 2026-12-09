@@ -15,10 +15,14 @@ const CONFIG_PATH = path.join(process.cwd(), 'data', 'e2e-config.json');
 // saveConfig splits the vision/reasoning capability maps into this sidecar —
 // a stale one from an interrupted run would override CONFIG_PATH's seeds.
 const CACHE_PATH = CONFIG_PATH.replace(/\.json$/, '.model-cache.json');
+const SECRETS_PATH = CONFIG_PATH.replace(/\.json$/, '.secrets.enc');
+const SECRETS_KEY_PATH = CONFIG_PATH.replace(/\.json$/, '.secrets.key');
 // The suite's own conversation store (LITECHAT_DATA_DIR, set in playwright.config) —
 // separate from the user's chats, and wiped per run so stale entries can never
 // leak into the sidebar and skew the tests' title assertions.
 const CONV_DIR = path.join(process.cwd(), 'data', 'e2e-conversations');
+const FOLDERS_PATH = path.join(process.cwd(), 'data', 'e2e-folders.json');
+const E2E_HOME = path.join(process.cwd(), 'data', 'e2e-home');
 // Flag file: while it exists, the mock 400s any payload carrying an image — the
 // upstream "turned vision off" case. Specs toggle it to exercise the evidence
 // path: optimistic send → 4xx → vision=false recorded.
@@ -34,7 +38,11 @@ export async function startMock(): Promise<void> {
 	// 400s every image turn in the next run, so clear it on setup, not just teardown.
 	rmSync(VISION_OFF_FLAG, { force: true });
 	rmSync(CACHE_PATH, { force: true });
+	rmSync(SECRETS_PATH, { force: true });
+	rmSync(SECRETS_KEY_PATH, { force: true });
 	rmSync(CONV_DIR, { recursive: true, force: true });
+	rmSync(FOLDERS_PATH, { force: true });
+	rmSync(E2E_HOME, { recursive: true, force: true });
 	mkdirSync(CONV_DIR, { recursive: true });
 	// Seed through the real persistence layer: the model-cache split makes the
 	// capability sidecar the source of truth for models/vision, so a raw
@@ -150,8 +158,12 @@ export async function stopMock(): Promise<void> {
 		await new Promise<void>((resolve) => server.close(() => resolve()));
 	}
 	rmSync(CONV_DIR, { recursive: true, force: true });
+	rmSync(FOLDERS_PATH, { force: true });
+	rmSync(E2E_HOME, { recursive: true, force: true });
 	rmSync(CONFIG_PATH, { force: true });
 	rmSync(CACHE_PATH, { force: true });
+	rmSync(SECRETS_PATH, { force: true });
+	rmSync(SECRETS_KEY_PATH, { force: true });
 	rmSync(VISION_OFF_FLAG, { force: true });
 }
 

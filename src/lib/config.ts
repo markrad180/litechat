@@ -1,11 +1,26 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import type { AppConfig, ModelCacheEntry, ModelCacheFile, ReasoningLevel, ServerConfig } from '#lib/types.js';
+import type {
+	AppConfig,
+	ModelCacheEntry,
+	ModelCacheFile,
+	ReasoningLevel,
+	ServerConfig,
+	TailorPreset
+} from '#lib/types.js';
+import {
+	getConfigPath,
+	getDataDir,
+	getLitechatHome,
+	getModelCachePath,
+	loadApiKeys,
+	saveApiKeys,
+	writeJsonAtomicSync
+} from '../server/storage.js';
 
 // Run from the project root: `npm run dev` or `node build`. LITECHAT_CONFIG
 // overrides the path so tests point at a scratch file, never the user's config.
-const CONFIG_PATH = process.env.LITECHAT_CONFIG ?? path.join(process.cwd(), 'data', 'config.json');
 const LEGACY_PATH = path.join(process.cwd(), 'config.json');
 
 // Bumped when the probing/capability logic changes in a way that invalidates cached
@@ -18,8 +33,22 @@ const CURRENT_MODEL_EPOCH = 1;
 // the disposable model-cache file, not the main config.
 const MODEL_CACHE_FIELDS = ['models', 'modelContext', 'vision', 'reasoning'] as const;
 
-function cachePathOf(configPath: string): string {
-	return configPath.replace(/\.json$/, '.model-cache.json');
+function normalizeCustomTailors(raw: unknown): TailorPreset[] | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const seen = new Set<string>();
+	const out: TailorPreset[] = [];
+	for (const item of raw) {
+		if (!item || typeof item !== 'object') continue;
+		const rec = item as Record<string, unknown>;
+		const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+		const label = typeof rec.label === 'string' ? rec.label.trim() : '';
+		const prompt = typeof rec.prompt === 'string' ? rec.prompt.trim() : '';
+		if (!id || !label || !prompt || label.length > 32 || prompt.length > 2000 || seen.has(id)) continue;
+		seen.add(id);
+		out.push({ id, label, prompt, category: 'custom' });
+		if (out.length >= 50) break;
+	}
+	return out;
 }
 
 export const defaultConfig: AppConfig = {
@@ -108,20 +137,39 @@ export function activeServer(cfg: AppConfig): ServerConfig | null {
 	return cfg.servers.find((s) => s.id === cfg.activeServerId) ?? null;
 }
 
+export function stripApiKeys(cfg: AppConfig): AppConfig {
+	return { ...cfg, servers: cfg.servers.map(({ apiKey: _apiKey, ...rest }) => rest as ServerConfig) };
+}
+
 // Read the model-cache file. A missing file, a corrupt file, or a stale epoch is a
 // wipe (empty) — `dirty` signals the on-disk cache needs (re)writing.
 function loadModelCacheFile(
 	cachePath: string
 ): { byServer: ModelCacheFile['byServer']; dirty: boolean } {
-	if (!existsSync(cachePath)) return { byServer: {}, dirty: true };
+	let sourcePath = cachePath;
+	let migrated = false;
+	if (!existsSync(cachePath)) {
+		const localCache = path.join(getLitechatHome(), 'model-cache.json');
+		if (path.resolve(cachePath) === path.resolve(localCache)) {
+			const legacyCache = path.join(getDataDir(), 'config.model-cache.json');
+			if (existsSync(legacyCache)) {
+				sourcePath = legacyCache;
+				migrated = true;
+			} else {
+				return { byServer: {}, dirty: true };
+			}
+		} else {
+			return { byServer: {}, dirty: true };
+		}
+	}
 	let file: ModelCacheFile;
 	try {
-		file = JSON.parse(readFileSync(cachePath, 'utf8')) as ModelCacheFile;
+		file = JSON.parse(readFileSync(sourcePath, 'utf8')) as ModelCacheFile;
 	} catch {
 		return { byServer: {}, dirty: true };
 	}
 	if (file.epoch !== CURRENT_MODEL_EPOCH) return { byServer: {}, dirty: true }; // stale → wipe
-	return { byServer: file.byServer ?? {}, dirty: false };
+	return { byServer: file.byServer ?? {}, dirty: migrated };
 }
 
 // Pull the re-derivable fields off a server into a cache entry.
@@ -135,15 +183,16 @@ function modelCacheOf(s: ServerConfig): ModelCacheEntry {
 	return out;
 }
 
-export function loadConfig(configPath = CONFIG_PATH, legacyPath = LEGACY_PATH): AppConfig {
-	const cachePath = cachePathOf(configPath);
-	if (existsSync(configPath)) {
+export function loadConfig(configPath?: string, legacyPath = LEGACY_PATH): AppConfig {
+	const resolvedConfigPath = configPath ?? getConfigPath();
+	const cachePath = getModelCachePath(configPath);
+	if (existsSync(resolvedConfigPath)) {
 		let raw: unknown;
 		try {
-			raw = JSON.parse(readFileSync(configPath, 'utf8'));
+			raw = JSON.parse(readFileSync(resolvedConfigPath, 'utf8'));
 		} catch (e) {
 			throw new Error(
-				`Cannot read ${configPath} (${e instanceof Error ? e.message : e}) — delete the file to reset`
+				`Cannot read ${resolvedConfigPath} (${e instanceof Error ? e.message : e}) — delete the file to reset`
 			);
 		}
 		const rec = (raw ?? {}) as Record<string, unknown>;
@@ -157,6 +206,8 @@ export function loadConfig(configPath = CONFIG_PATH, legacyPath = LEGACY_PATH): 
 					? rec.contextReserve
 					: rawServers.find((s) => typeof s.contextReserve === 'number')?.contextReserve;
 			let strippedAny = false;
+			let migratedSecrets = false;
+			const storedKeys = loadApiKeys(configPath);
 			const servers = rawServers.map(({ contextReserve: _contextReserve, ...s }) => {
 				const rec = s as unknown as Record<string, unknown>;
 				for (const k of MODEL_CACHE_FIELDS)
@@ -164,26 +215,40 @@ export function loadConfig(configPath = CONFIG_PATH, legacyPath = LEGACY_PATH): 
 						delete rec[k];
 						strippedAny = true;
 					}
+				if ('apiKey' in rec) {
+					if (typeof rec.apiKey === 'string' && rec.apiKey) {
+						storedKeys[s.id] = rec.apiKey;
+						migratedSecrets = true;
+					} else {
+						// Strip empty legacy plaintext apiKey field too
+						migratedSecrets = true;
+					}
+					delete rec.apiKey;
+				}
 				return s;
 			});
 			const cache = loadModelCacheFile(cachePath);
+			const customTailors = normalizeCustomTailors(rec.customTailors);
 			const cfg: AppConfig = {
 				// `models` is required on ServerConfig (seedModel indexes it); a wiped/
 				// empty cache must still yield an array, never undefined.
 				servers: servers.map((s) => {
 					const entry = cache.byServer[s.id] ?? {};
-					return { ...s, ...entry, models: entry.models ?? [] };
+					return { ...s, ...entry, apiKey: storedKeys[s.id] ?? '', models: entry.models ?? [] };
 				}),
 				activeServerId: typeof rec.activeServerId === 'string' ? rec.activeServerId : null,
 				accent: typeof rec.accent === 'string' ? rec.accent : '',
 				theme: rec.theme === 'dark' ? 'dark' : 'light',
+				...(rec.threadWidth === 'narrow' || rec.threadWidth === 'fit' || rec.threadWidth === 'wide'
+					? { threadWidth: rec.threadWidth }
+					: {}),
 				...(typeof rec.sidebarWidth === 'number' ? { sidebarWidth: rec.sidebarWidth } : {}),
 				...(typeof rec.composerHeight === 'number' ? { composerHeight: rec.composerHeight } : {}),
-				...(reserve !== undefined ? { contextReserve: reserve } : {})
+				...(reserve !== undefined ? { contextReserve: reserve } : {}),
+				...(customTailors !== undefined ? { customTailors } : {})
 			};
-			// Persist the split once — legacy inline fields stripped and/or the cache was
-			// missing/stale (wiped). Steady state (nothing stripped, cache fresh) is read-only.
-			if (strippedAny || cache.dirty) saveConfig(cfg, configPath);
+			// Persist the split once — legacy inline fields/plaintext keys stripped and/or cache missing/stale.
+			if (strippedAny || migratedSecrets || cache.dirty) saveConfig(cfg, configPath);
 			return cfg;
 		}
 		// v2 single-endpoint → wrap, persist the migrated shape, return it.
@@ -207,23 +272,28 @@ export function loadConfig(configPath = CONFIG_PATH, legacyPath = LEGACY_PATH): 
 	return seed;
 }
 
-export function saveConfig(cfg: AppConfig, configPath = CONFIG_PATH): void {
-	mkdirSync(path.dirname(configPath), { recursive: true });
-	// Main config: identity/settings only — the re-derivable model-cache fields are split
-	// out so an upgrade can wipe them without touching the user's servers and settings.
+export function saveConfig(cfg: AppConfig, configPath?: string): void {
+	const resolvedConfigPath = configPath ?? getConfigPath();
+	const cachePath = getModelCachePath(configPath);
+	// Main config: identity/settings only — re-derivable model-cache fields AND
+	// API keys are split out (keys are encrypted locally in secrets.enc, never plaintext in config.json).
+	const keys: Record<string, string> = {};
 	const main: Record<string, unknown> = {
 		...cfg,
 		servers: cfg.servers.map((s) => {
+			if (s.apiKey) keys[s.id] = s.apiKey;
 			const out = { ...s } as unknown as Record<string, unknown>;
 			for (const k of MODEL_CACHE_FIELDS) delete out[k];
+			delete out.apiKey;
 			return out;
 		})
 	};
-	writeFileSync(configPath, JSON.stringify(main, null, '\t'));
+	writeJsonAtomicSync(resolvedConfigPath, main);
+	saveApiKeys(keys, configPath);
 	// Model cache: the re-derivable per-model data, stamped with the current epoch.
 	const cache: ModelCacheFile = {
 		epoch: CURRENT_MODEL_EPOCH,
 		byServer: Object.fromEntries(cfg.servers.map((s) => [s.id, modelCacheOf(s)]))
 	};
-	writeFileSync(cachePathOf(configPath), JSON.stringify(cache, null, '\t'));
+	writeJsonAtomicSync(cachePath, cache);
 }

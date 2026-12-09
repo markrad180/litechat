@@ -2,8 +2,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { AttachmentMeta } from '#lib/types.js';
 import { extract } from './extract.js';
-
-const DATA_DIR = process.env.LITECHAT_DATA_DIR ?? path.join(process.cwd(), 'data', 'conversations');
+import { getConversationsDir } from './storage.js';
 
 // Upload limits — one place, echoed verbatim into the 400 messages the UI shows.
 export const LIMITS = {
@@ -20,7 +19,7 @@ const TEXT_CAP = 2_000_000;
 
 function dirFor(convId: string): string {
 	if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(convId)) throw new Error(`Invalid conversation id: ${convId}`);
-	return path.join(DATA_DIR, convId, 'attachments');
+	return path.join(getConversationsDir(), convId, 'attachments');
 }
 
 function extOf(meta: AttachmentMeta): string {

@@ -50,4 +50,18 @@ describe('updateConversation', () => {
 		const updated = await updateConversation('touch-test', { model: 'm2' });
 		expect(updated.updatedAt).toBeGreaterThan(1);
 	});
+
+	it('persists folderId, pinned, and starred without bumping updatedAt when touch is false', async () => {
+		const before = await updateConversation('touch-test', { folderId: 'f1', pinned: true, starred: true }, false);
+		const after = await updateConversation('touch-test', { pinned: false }, false);
+		expect(after.updatedAt).toBe(before.updatedAt);
+		expect(after.folderId).toBe('f1');
+		expect(after.pinned).toBe(false);
+		expect(after.starred).toBe(true);
+
+		const listed = (await listConversations()).find((c) => c.id === 'touch-test');
+		expect(listed?.folderId).toBe('f1');
+		expect(listed?.pinned).toBe(false);
+		expect(listed?.starred).toBe(true);
+	});
 });
