@@ -219,7 +219,7 @@ export function tailorIdentityKey(t: Pick<AppliedTailor, 'presetId' | 'customIns
 	return `label:${t.label.trim().toLowerCase()}`;
 }
 
-// Pure, shared recipe resolver used by both the Tailor Mixer UI preview and the
+// Pure, shared recipe resolver used by both the Response Tailor UI preview and the
 // /api/chat/tailor endpoint so what the UI shows matches what the model receives.
 export function resolveTailorRecipe(opts: {
 	inherited: readonly AppliedTailor[];

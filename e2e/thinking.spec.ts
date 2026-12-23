@@ -163,6 +163,16 @@ test('thinking status badge re-appears with a new verb (and hides caret) when mo
 	await expect(page.getByText('Final verified answer is 4.')).toBeVisible({ timeout: 15_000 });
 	await expect(page.locator('.thinking-badge')).toHaveCount(0);
 
+	// Intermediate tool-call message must not show Copy or Tailor buttons; final answer must show both
+	const intermediateMsg = page.locator('.msg.assistant', { hasText: 'Checking with calculator...' });
+	await expect(intermediateMsg).toBeVisible();
+	await expect(intermediateMsg.locator('[aria-label="Copy response"]')).toHaveCount(0);
+	await expect(intermediateMsg.locator('[aria-label="Tailor response"]')).toHaveCount(0);
+
+	const finalMsg = page.locator('.msg.assistant', { hasText: 'Final verified answer is 4.' });
+	await expect(finalMsg.locator('[aria-label="Copy response"]')).toHaveCount(1);
+	await expect(finalMsg.locator('[aria-label="Tailor response"]')).toHaveCount(1);
+
 	const convId = await page.evaluate(() => location.hash.slice(1));
 	if (convId) {
 		await page.evaluate((id) => fetch(`/api/conversations/${id}`, { method: 'DELETE' }), convId);

@@ -2,11 +2,22 @@
 
 All notable changes to LiteChat are documented here.
 
+## [0.5.2] - 2026-12-22
+
+### Changed
+
+- Standardized Response Tailoring terminology across documentation, tests, and code to **Response Tailor** / **response tailoring**.
+
+### Fixed
+
+- Intermediate assistant tool-call steps (e.g., pre-search text emitted alongside `web_search` or `calculator` calls) no longer render **Copy response** or **Tailor response** buttons, and `POST /api/chat/tailor` now rejects tool-call turns so only final assistant responses can be copied or tailored.
+- Whitespace-only assistant tool-call rounds now merge cleanly into the surrounding thinking/tool block instead of splitting into an empty message.
+
 ## [0.5.1] - 2026-12-22
 
 ### Added
 
-- **Multi-select & daisy-chained Tailor Mixer:** replaced the two-step category menu with a flat Tailor Mixer popover where you can combine multiple presets at once (`Condense + Humanize`) and daisy-chain refinements across tailored versions (`Condense + Humanize → Custom`) with `⌘↵` / `Ctrl+↵`. **Length** (Condense, Expand, TL;DR), **Format** (Paragraph, Bullet, Table, Action Items), and **Tone** (Professional, Casual) act as mutually exclusive axes with automatic conflict swapping, while **Style** (Humanize, ELI5) and **Custom** tailors stack freely. Active tailors inherit cleanly, individual presets or custom instructions can be removed (reverting to Original if all are cleared), **Reset** starts fresh from Original, and custom tailors in **Settings → Tailors** can optionally specify a replaced category.
+- **Multi-select & daisy-chained Response Tailor:** replaced the two-step category menu with a flat Response Tailor popover where you can combine multiple presets at once (`Condense + Humanize`) and daisy-chain refinements across tailored versions (`Condense + Humanize → Custom`) with `⌘↵` / `Ctrl+↵`. **Length** (Condense, Expand, TL;DR), **Format** (Paragraph, Bullet, Table, Action Items), and **Tone** (Professional, Casual) act as mutually exclusive axes with automatic conflict swapping, while **Style** (Humanize, ELI5) and **Custom** tailors stack freely. Active tailors inherit cleanly, individual presets or custom instructions can be removed (reverting to Original if all are cleared), **Reset** starts fresh from Original, and custom tailors in **Settings → Tailors** can optionally specify a replaced category.
 - **Thinking block soft-follow, Latest chip & status verbs:** the *Thinking* box now soft-follows the live reasoning stream and shows a floating **Latest** chip when scrolled up (both while streaming and on long finished blocks). Closing *Thinking* mid-stream keeps it collapsed across tokens and tool rounds, displaying a state-reactive spinner and playful verb next to *Assistant* (200 unique verbs across 10 selectable themes, configurable in **Settings → Visual**).
 - **Automatic background model refresh:** LiteChat now silently refreshes the active server's live `/models` list on startup, storage folder switch, and when activating an existing server in **Manage servers** via `POST /api/servers/refresh`, updating models, context windows, and vision metadata without clobbering observed vision outcomes, stored API keys, or cached models when offline.
 - **Hover tooltips across message controls:** added sleek delayed CSS tooltips (`data-tip`) for token/speed/time stats, **Copy prompt** / **Copy response** / **Copy code** (with instant `"Copied!"` feedback), **Tailor response**, and **Remove tailored version**.

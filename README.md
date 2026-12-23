@@ -8,7 +8,7 @@
 
 <!-- Keep the version badge in sync with package.json on release -->
 
-[![Version](https://img.shields.io/badge/version-0.5.1-007fff)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.5.2-007fff)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f)](LICENSE)
 ![Svelte 5](https://img.shields.io/badge/Svelte-5-ff3e00?logo=svelte&logoColor=white)
 ![Node ≥20.19](https://img.shields.io/badge/Node-%E2%89%A520.19-339933?logo=nodedotjs&logoColor=white)
@@ -50,12 +50,12 @@ Drop, pick, or paste (`⌘V` / `Ctrl+V`) PDFs, Word/Excel/PowerPoint docs, EPUBs
 </picture>
 
 ### Response Tailoring
-Need an answer shorter, punchier, or turned into bullets without re-prompting from scratch? Open the **Tailor Mixer** under any reply to stack presets (`Condense + Bullet`, `Humanize`, `ELI5`, `Table`, or your own saved tailors), daisy-chain refinements, and flip between versions (`‹ 1/N ›`) while keeping the original intact.
+Need an answer shorter, punchier, or turned into bullets without re-prompting from scratch? Open the **Response Tailor** under any reply to stack presets (`Condense + Bullet`, `Humanize`, `ELI5`, `Table`, or your own saved tailors), daisy-chain refinements, and flip between versions (`‹ 1/N ›`) while keeping the original intact.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/tailor-dark.webp">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/tailor-light.webp">
-  <img alt="Tailor Mixer popover with Condense + Bullet active and the 2/2 version switcher" src="docs/assets/tailor-light.webp" width="100%">
+  <img alt="Response Tailor popover with Condense + Bullet active and the 2/2 version switcher" src="docs/assets/tailor-light.webp" width="100%">
 </picture>
 
 ### One-click launch and updates
@@ -136,7 +136,7 @@ conversations and settings are **never touched**.
 
 ## Learn more
 
-- **[Usage & Settings](docs/USAGE.md)** — models, built-in `web_search` / `web_fetch` / `calculator` tools, collapsible *Thinking* view, Tailor Mixer, nested folders, `⌘K` chat search, and all settings tabs
+- **[Usage & Settings](docs/USAGE.md)** — models, built-in `web_search` / `web_fetch` / `calculator` tools, collapsible *Thinking* view, Response Tailor, nested folders, `⌘K` chat search, and all settings tabs
 - **[Data & Security](docs/DATA-AND-SECURITY.md)** — syncable data folder vs. machine-local `~/.litechat/`, AES-256-GCM API key encryption, and localhost security model
 - **[Development & Manual Setup](docs/DEVELOPMENT.md)** — running manually, production builds, Windows (Git Bash), unit & Playwright tests, and regenerating README visuals
 - **[Changelog](CHANGELOG.md)** — release history

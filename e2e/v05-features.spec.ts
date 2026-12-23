@@ -124,7 +124,7 @@ test('v0.5.0 features: links, clipboard paste, folders, pin/star, search, tailor
 	});
 	await page.locator('.search-clear').click();
 
-	// 5. Response Tailoring: Multi-select Tailor Mixer, conflict auto-swap, daisy-chain, Version Switch & Delete
+	// 5. Response Tailoring: Multi-select Response Tailor, conflict auto-swap, daisy-chain, Version Switch & Delete
 	await page.locator('.msg[data-msg-index="1"] [aria-label="Tailor response"]').click();
 	await expect(page.locator('.tailor-popover')).toBeVisible();
 	await page.locator('.tailor-popover .tailor-pill', { hasText: 'Condense' }).click();

@@ -65,7 +65,13 @@ export async function POST({ request }: { request: Request }) {
 	}
 
 	const targetMsg = conv.messages[body.messageIndex];
-	if (!targetMsg || targetMsg.role !== 'assistant' || typeof targetMsg.content !== 'string' || !targetMsg.content.trim()) {
+	if (
+		!targetMsg ||
+		targetMsg.role !== 'assistant' ||
+		Boolean(targetMsg.tool_calls?.length) ||
+		typeof targetMsg.content !== 'string' ||
+		!targetMsg.content.trim()
+	) {
 		return json({ error: 'Target message is not a valid assistant response' }, { status: 400 });
 	}
 	if ((targetMsg.versions?.length ?? 0) >= 25) {

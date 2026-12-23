@@ -169,8 +169,8 @@ async function hero(page: Page, theme: Theme, pdf: Buffer) {
 	execFileSync('img2webp', args);
 }
 
-// Tailor Mixer: run Condense + Bullet to create v2 (‹ 2/2 ›), then re-open the
-// Mixer on v2 so both the active presets and the version switcher are visible.
+// Response Tailor: run Condense + Bullet to create v2 (‹ 2/2 ›), then re-open
+// the Response Tailor on v2 so both the active presets and the version switcher are visible.
 async function tailor(page: Page, theme: Theme) {
 	const msg = page.locator('.msg.assistant').last();
 	await msg.hover();
@@ -183,7 +183,7 @@ async function tailor(page: Page, theme: Theme) {
 	await page.locator('.tailor-run-btn').click();
 	await expect(page.locator('.ver-count')).toHaveText('2/2', { timeout: 20_000 });
 
-	// Re-open the Mixer on v2 so Condense + Bullet AND ‹ 2/2 › show together.
+	// Re-open the Response Tailor on v2 so Condense + Bullet AND ‹ 2/2 › show together.
 	await msg.hover();
 	await msg.locator('[aria-label="Tailor response"]').click();
 	await expect(pop).toBeVisible();

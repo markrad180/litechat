@@ -20,7 +20,7 @@
   button, drag-and-drop anywhere in the window, or paste directly from the
   clipboard (`⌘V` / `Ctrl+V`).
 - **Response tailoring:** click the pencil-in-square button under any assistant
-  response to open the **Tailor Mixer** and rewrite it in place with 11 built-in
+  response to open the **Response Tailor** and rewrite it in place with 11 built-in
   presets (**Length**: Condense, Expand, TL;DR; **Format**: Paragraph, Bullet,
   Table, Action Items; **Tone**: Professional, Casual; **Style**: Humanize,
   ELI5), a one-off instruction, or your own saved custom tailors. Combine

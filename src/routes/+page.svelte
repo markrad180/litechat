@@ -1101,7 +1101,7 @@
 		for (let i = 0; i < list.length; i++) {
 			const m = list[i];
 			if (m.role === 'tool') continue;
-			if (m.role === 'assistant' && !m.content) {
+			if (m.role === 'assistant' && !(typeof m.content === 'string' && m.content.trim())) {
 				if (!group) group = { role: 'assistant', content: '' };
 				if (m.reasoning) {
 					group.reasoning = group.reasoning ? `${group.reasoning}\n\n${m.reasoning}` : m.reasoning;
@@ -1688,7 +1688,7 @@
 								results={toolResultsFor(item.msg)}
 								attachments={attachmentsFor(item.msg)}
 								onThumbClick={(a) => (lightbox = { url: a.url, name: a.name })}
-								ontailor={item.messageIndex !== null && item.msg.role === 'assistant'
+								ontailor={item.messageIndex !== null && item.msg.role === 'assistant' && !item.msg.tool_calls?.length
 									? (opts) => void tailorMessage(item.messageIndex!, opts)
 									: undefined}
 								onversion={item.messageIndex !== null

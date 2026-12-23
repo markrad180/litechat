@@ -371,4 +371,36 @@ describe('POST /api/chat/tailor and version management', () => {
 		expect(after.messages[1].content).toBe('Original');
 		expect(after.messages[1].versions).toBeUndefined();
 	});
+
+	it('rejects tailoring intermediate assistant messages that carry tool_calls', async () => {
+		const conv = await createConversation({ title: 'Tool step', model: 'm1' });
+		await updateConversation(
+			conv.id,
+			{
+				messages: [
+					{ role: 'user', content: 'Check the weather' },
+					{
+						role: 'assistant',
+						content: 'Let me search the web for that.',
+						tool_calls: [{ id: 'c1', name: 'web_search', arguments: '{"query":"weather"}' }]
+					},
+					{ role: 'tool', tool_call_id: 'c1', name: 'web_search', content: 'Sunny 72F' },
+					{ role: 'assistant', content: 'It is sunny and 72°F.' }
+				]
+			},
+			false
+		);
+		const res = await tailorPost({
+			request: new Request('http://localhost/api/chat/tailor', {
+				method: 'POST',
+				body: JSON.stringify({
+					conversationId: conv.id,
+					messageIndex: 1,
+					model: 'm1',
+					presetId: 'condense'
+				})
+			})
+		});
+		expect(res.status).toBe(400);
+	});
 });

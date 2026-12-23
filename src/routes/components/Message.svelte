@@ -92,7 +92,7 @@
 			: currentVersion?.label ?? 'Original'
 	);
 
-	// Tailor Mixer popover state (flat multi-select card with radio conflict groups & daisy-chain inheritance)
+	// Response Tailor popover state (flat multi-select card with radio conflict groups & daisy-chain inheritance)
 	let tailorOpen = $state(false);
 	let tailorBtnEl: HTMLButtonElement | null = $state(null);
 	let tailorPopEl: HTMLDivElement | null = $state(null);
@@ -260,7 +260,7 @@
 		droppedInheritedKeys = {};
 	}
 
-	function submitMixer() {
+	function submitTailor() {
 		if (isRevertToOriginal) {
 			closeTailorPopover();
 			onversion?.(0);
@@ -282,9 +282,9 @@
 		ontailor?.(opts);
 	}
 
-	function onMixerFormSubmit(e: SubmitEvent) {
+	function onTailorFormSubmit(e: SubmitEvent) {
 		e.preventDefault();
-		submitMixer();
+		submitTailor();
 	}
 
 	$effect(() => {
@@ -303,7 +303,7 @@
 				closeTailorPopover(true);
 			} else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
 				e.preventDefault();
-				submitMixer();
+				submitTailor();
 			}
 		};
 		const onResize = () => positionTailorPopover();
@@ -320,6 +320,7 @@
 	// Content is a string wherever persisted; ContentBlock[] is wire-only, so the
 	// string-only paths below guard the union type defensively.
 	const contentText = $derived(typeof message.content === 'string' ? message.content : '');
+	const hasContent = $derived(contentText.trim().length > 0);
 	const html = $derived(message.role === 'assistant' && contentText ? renderMarkdown(contentText) : '');
 	// User bubbles are plain text, not markdown. Tidy the composer's raw newlines
 	// (trailing spaces, 3+ blank lines) and linkify bare URLs so long ones wrap
@@ -333,6 +334,9 @@
 		);
 	});
 	const calls = $derived(message.tool_calls ?? []);
+	// Intermediate assistant turns that invoke tools precede the final reply;
+	// hide response-level actions (Copy / Tailor) so only completed answers show them.
+	const isToolStep = $derived(calls.length > 0);
 	const toolsInFlight = $derived(tools.some((t) => !t.summary));
 	const effectivePhase = $derived<LivePhase | undefined>(
 		phase ??
@@ -862,7 +866,7 @@
 				<span class="caret"></span>
 			{/if}
 		{/if}
-		{#if message.role === 'assistant' && !live && (message.stats || contentText || hasVersions)}
+		{#if message.role === 'assistant' && !live && (message.stats || (hasContent && !isToolStep) || hasVersions)}
 			<div class="msg-stats">
 				{#if message.stats}
 				<span class="stat stat-prompt" data-tip="Prompt processing · {message.stats.prompt.toLocaleString()} tokens">
@@ -882,7 +886,7 @@
 					{fmtCount(message.stats.prompt + message.stats.completion)}
 				</span>
 				{/if}
-				{#if contentText}
+				{#if hasContent && !isToolStep}
 					<button
 						class="stat-copy"
 						aria-label="Copy response"
@@ -892,9 +896,9 @@
 						{@html COPY_ICON}
 					</button>
 				{/if}
-				{#if (contentText && ontailor) || (hasVersions && currentVersion)}
+				{#if (hasContent && !isToolStep && ontailor) || (hasVersions && currentVersion)}
 					<span class="tailor-pill-group" class:modified={hasVersions && Boolean(currentVersion)}>
-						{#if contentText && ontailor}
+						{#if hasContent && !isToolStep && ontailor}
 							<button
 								class="stat-copy stat-tailor"
 								type="button"
@@ -910,7 +914,7 @@
 							</button>
 						{/if}
 						{#if hasVersions && currentVersion}
-							{#if contentText && ontailor}
+							{#if hasContent && !isToolStep && ontailor}
 								<span class="ver-sep" aria-hidden="true"></span>
 							{/if}
 							<span class="ver-switcher">
@@ -1093,7 +1097,7 @@
 						<form
 							class="tailor-custom-form"
 							class:selected={Boolean(customText.trim())}
-							onsubmit={onMixerFormSubmit}
+							onsubmit={onTailorFormSubmit}
 						>
 							<input
 								class="tailor-custom-input"
@@ -1167,7 +1171,7 @@
 								? `Tailor · ${resolvedRecipe.label} (⌘↵)`
 								: 'Select tailors to run'}
 						disabled={!canSubmitTailor && !isRevertToOriginal}
-						onclick={submitMixer}
+						onclick={submitTailor}
 					>
 						{#if isRevertToOriginal}
 							Original
