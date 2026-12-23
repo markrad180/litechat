@@ -2,6 +2,28 @@
 
 All notable changes to LiteChat are documented here.
 
+## [0.5.1] - 2026-12-22
+
+### Added
+
+- **Multi-select & daisy-chained Tailor Mixer:** replaced the two-step category menu with a flat Tailor Mixer popover where you can combine multiple presets at once (`Condense + Humanize`) and daisy-chain refinements across tailored versions (`Condense + Humanize → Custom`) with `⌘↵` / `Ctrl+↵`. **Length** (Condense, Expand, TL;DR), **Format** (Paragraph, Bullet, Table, Action Items), and **Tone** (Professional, Casual) act as mutually exclusive axes with automatic conflict swapping, while **Style** (Humanize, ELI5) and **Custom** tailors stack freely. Active tailors inherit cleanly, individual presets or custom instructions can be removed (reverting to Original if all are cleared), **Reset** starts fresh from Original, and custom tailors in **Settings → Tailors** can optionally specify a replaced category.
+- **Thinking block soft-follow, Latest chip & status verbs:** the *Thinking* box now soft-follows the live reasoning stream and shows a floating **Latest** chip when scrolled up (both while streaming and on long finished blocks). Closing *Thinking* mid-stream keeps it collapsed across tokens and tool rounds, displaying a state-reactive spinner and playful verb next to *Assistant* (200 unique verbs across 10 selectable themes, configurable in **Settings → Visual**).
+- **Automatic background model refresh:** LiteChat now silently refreshes the active server's live `/models` list on startup, storage folder switch, and when activating an existing server in **Manage servers** via `POST /api/servers/refresh`, updating models, context windows, and vision metadata without clobbering observed vision outcomes, stored API keys, or cached models when offline.
+- **Hover tooltips across message controls:** added sleek delayed CSS tooltips (`data-tip`) for token/speed/time stats, **Copy prompt** / **Copy response** / **Copy code** (with instant `"Copied!"` feedback), **Tailor response**, and **Remove tailored version**.
+
+### Changed
+
+- **Upgraded chat search engine:** replaced basic substring scanning with a live-updated in-memory inverted index and 4-stage BM25 ranking pipeline supporting quoted phrases (`"dark mode"`), word-boundary and live prefix matching, compound join / hyphenated split (`svelte kit` ↔ `sveltekit`), code/symbol tokens (`c++`, `$state`, `foo(bar)`), Unicode diacritic/smart-quote folding, Damerau-Levenshtein typo rescue (labeled *Closest matches*), stopword relaxation for longer queries, and instant `Enter`-to-open. Jumping to a message hit now targets the first matched phrase or densest word cluster.
+- **Tailor prompt fidelity:** chained rewrites always pass `<original_response>` as the factual authority alongside `<current_version>` so facts, links, and code blocks aren't lost across multi-step refinements.
+- **Live streaming phases:** the blinking output caret now hides when the model pauses output to think again after tool calls, and multi-round reasoning inserts clean paragraph breaks.
+
+### Fixed
+
+- Eliminated false *"This chat was updated on disk"* banners triggered by LiteChat's own background auto-titling, attachment uploads/deletes, or stopped-stream saves.
+- Fixed the sync banner's **Reload** button so clicking it actually reloads the currently open conversation from disk.
+- Remapped `parentVersion` indices when deleting an earlier tailored version so remaining version lineages stay consistent.
+- Clicking **Thinking** to collapse it while streaming no longer snaps back open on the next reasoning token.
+
 ## [0.5.0] - 2026-12-08
 
 ### Added

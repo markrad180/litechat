@@ -33,6 +33,13 @@ export const VISION_OFF_FLAG = path.join(process.cwd(), 'data', 'e2e-vision-off'
 // in the globalSetup process, so tests read it back over /v1/captured.
 const capturedBodies: { messages?: unknown[] }[] = [];
 
+// Mutable /v1/models response state so E2E specs can simulate model swaps,
+// empty model lists, or upstream failures via POST /v1/mock-models.
+let mockModelsState: { status: number; data: Record<string, unknown>[] } = {
+	status: 200,
+	data: [{ id: 'mock-1' }]
+};
+
 export async function startMock(): Promise<void> {
 	// A run interrupted mid vision-off test leaves the flag behind; a stale flag
 	// 400s every image turn in the next run, so clear it on setup, not just teardown.
@@ -75,9 +82,32 @@ export async function startMock(): Promise<void> {
 			return;
 		}
 
+		if (req.method === 'POST' && url.startsWith('/v1/mock-models')) {
+			let body = '';
+			req.on('data', (c) => (body += c));
+			req.on('end', () => {
+				try {
+					const parsed = JSON.parse(body) as { status?: number; data?: Record<string, unknown>[] };
+					mockModelsState = {
+						status: typeof parsed.status === 'number' ? parsed.status : 200,
+						data: Array.isArray(parsed.data) ? parsed.data : []
+					};
+				} catch {
+					/* ignore malformed */
+				}
+				res.writeHead(200, { 'content-type': 'application/json' });
+				res.end(JSON.stringify(mockModelsState));
+			});
+			return;
+		}
+
 		if (req.method === 'GET' && url.startsWith('/v1/models')) {
-			res.writeHead(200, { 'content-type': 'application/json' });
-			res.end(JSON.stringify({ data: [{ id: 'mock-1' }] }));
+			res.writeHead(mockModelsState.status, { 'content-type': 'application/json' });
+			if (mockModelsState.status >= 200 && mockModelsState.status < 300) {
+				res.end(JSON.stringify({ data: mockModelsState.data }));
+			} else {
+				res.end(JSON.stringify({ error: 'mock upstream unavailable' }));
+			}
 			return;
 		}
 
@@ -124,6 +154,100 @@ export async function startMock(): Promise<void> {
 				}
 
 				res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+				const promptText = JSON.stringify(parsed.messages ?? []);
+				if (promptText.includes('THINK_TOOL_RETHINK')) {
+					const hasToolResult = (parsed.messages as { role?: string }[] | undefined)?.some((m) => m.role === 'tool');
+					if (!hasToolResult) {
+						// Round 0: initial thinking -> interim text + calculator tool call
+						let i = 0;
+						const timer = setInterval(() => {
+							if (i < 12) {
+								res.write(
+									`data: ${JSON.stringify({
+										choices: [{ delta: { reasoning_content: `Round 1 thought ${i}\n` } }]
+									})}\n\n`
+								);
+								i++;
+							} else {
+								clearInterval(timer);
+								res.write(
+									`data: ${JSON.stringify({
+										choices: [
+											{
+												delta: {
+													content: 'Checking with calculator... ',
+													tool_calls: [
+														{
+															index: 0,
+															id: 'call_e2e_1',
+															type: 'function',
+															function: { name: 'calculator', arguments: '{"expression":"2+2"}' }
+														}
+													]
+												}
+											}
+										]
+									})}\n\n`
+								);
+								res.write('data: [DONE]\n\n');
+								res.end();
+							}
+						}, 50);
+						return;
+					}
+					// Round 1 (after tool result): emit a little output, then do more thinking, then final answer
+					let step = 0;
+					const timer = setInterval(() => {
+						if (step === 0) {
+							res.write(
+								`data: ${JSON.stringify({
+									choices: [{ delta: { content: 'Got the tool result. ' } }]
+								})}\n\n`
+							);
+						} else if (step <= 18) {
+							res.write(
+								`data: ${JSON.stringify({
+									choices: [{ delta: { reasoning_content: `Post-output rethink ${step}\n` } }]
+								})}\n\n`
+							);
+						} else {
+							clearInterval(timer);
+							res.write(
+								`data: ${JSON.stringify({
+									choices: [{ delta: { content: 'Final verified answer is 4.' } }]
+								})}\n\n`
+							);
+							res.write('data: [DONE]\n\n');
+							res.end();
+						}
+						step++;
+					}, 60);
+					return;
+				}
+				if (promptText.includes('THINK_LONG')) {
+					// Stream enough reasoning lines to overflow the 240px thinking box while
+					// keeping the stream open long enough to test unpinning, Latest, and closing.
+					let i = 0;
+					const totalThink = 60;
+					const timer = setInterval(() => {
+						if (i < totalThink) {
+							res.write(
+								`data: ${JSON.stringify({
+									choices: [{ delta: { reasoning_content: `Reasoning step ${i}: analyzing details thoroughly.\n` } }]
+								})}\n\n`
+							);
+							i++;
+						} else {
+							clearInterval(timer);
+							res.write(
+								`data: ${JSON.stringify({ choices: [{ delta: { content: 'Final answer after thinking.' } }] })}\n\n`
+							);
+							res.write('data: [DONE]\n\n');
+							res.end();
+						}
+					}, 50);
+					return;
+				}
 				// ~30 token frames at 50ms spacing so a stop mid-stream is reliable.
 				let i = 0;
 				const total = 30;

@@ -1,21 +1,9 @@
 import { json } from '@sveltejs/kit';
 import { loadConfig, saveConfig, stripApiKeys } from '#lib/config.js';
-import type { AppConfig, ServerConfig, TailorPreset } from '#lib/types.js';
+import { BUILT_IN_TAILOR_IDS, isTailorConflictGroup } from '#lib/tailors.js';
+import { isThinkingVerbThemeId } from '#lib/thinking-verbs.js';
+import type { AppConfig, ServerConfig, TailorPreset, ThinkingVerbThemeId } from '#lib/types.js';
 import { getDataDir, isStorageAvailable } from '../../../server/storage.js';
-
-const BUILT_IN_TAILOR_IDS = new Set([
-	'condense',
-	'expand',
-	'tldr',
-	'eli5',
-	'paragraph',
-	'bullet',
-	'table',
-	'action-items',
-	'humanize',
-	'professional',
-	'casual'
-]);
 
 function storageUnavailable() {
 	return json(
@@ -79,10 +67,37 @@ export async function PUT({ request }: { request: Request }) {
 			if (!prompt || prompt.length > 2000) {
 				return json({ error: 'custom tailor prompt must be 1–2000 characters' }, { status: 400 });
 			}
+			const rawConflict = (item as { conflictGroup?: unknown }).conflictGroup;
+			if (rawConflict !== undefined && rawConflict !== '' && !isTailorConflictGroup(rawConflict)) {
+				return json({ error: 'custom tailor conflictGroup must be "length", "format", or "tone"' }, { status: 400 });
+			}
+			const conflictGroup = isTailorConflictGroup(rawConflict) ? rawConflict : undefined;
 			seen.add(id);
-			normalized.push({ id, label, prompt, category: 'custom' });
+			normalized.push({ id, label, prompt, category: 'custom', ...(conflictGroup ? { conflictGroup } : {}) });
 		}
 		validatedTailors = normalized;
+	}
+
+	let validatedVerbThemes: ThinkingVerbThemeId[] | undefined = prev.thinkingVerbThemes;
+	if (patch.thinkingVerbThemes !== undefined) {
+		if (!Array.isArray(patch.thinkingVerbThemes)) {
+			return json({ error: 'thinkingVerbThemes must be an array' }, { status: 400 });
+		}
+		const seen = new Set<ThinkingVerbThemeId>();
+		const normalized: ThinkingVerbThemeId[] = [];
+		for (const item of patch.thinkingVerbThemes) {
+			if (!isThinkingVerbThemeId(item)) {
+				return json({ error: `invalid thinkingVerbThemes entry "${String(item)}"` }, { status: 400 });
+			}
+			if (!seen.has(item)) {
+				seen.add(item);
+				normalized.push(item);
+			}
+		}
+		if (normalized.length === 0) {
+			return json({ error: 'thinkingVerbThemes must include at least one theme' }, { status: 400 });
+		}
+		validatedVerbThemes = normalized;
 	}
 
 	const sidebarWidth = patch.sidebarWidth !== undefined ? patch.sidebarWidth : prev.sidebarWidth;
@@ -99,7 +114,8 @@ export async function PUT({ request }: { request: Request }) {
 		...(sidebarWidth !== undefined ? { sidebarWidth } : {}),
 		...(composerHeight !== undefined ? { composerHeight } : {}),
 		...(contextReserve !== undefined ? { contextReserve } : {}),
-		...(validatedTailors !== undefined ? { customTailors: validatedTailors } : {})
+		...(validatedTailors !== undefined ? { customTailors: validatedTailors } : {}),
+		...(validatedVerbThemes !== undefined ? { thinkingVerbThemes: validatedVerbThemes } : {})
 	};
 	for (const s of next.servers) {
 		if (typeof s.id !== 'string' || !s.id.trim())

@@ -124,21 +124,40 @@ test('v0.5.0 features: links, clipboard paste, folders, pin/star, search, tailor
 	});
 	await page.locator('.search-clear').click();
 
-	// 5. Response Tailoring: Inline Horizontal Bloom -> Preset + Custom + Version Switch + Delete
+	// 5. Response Tailoring: Multi-select Tailor Mixer, conflict auto-swap, daisy-chain, Version Switch & Delete
 	await page.locator('.msg[data-msg-index="1"] [aria-label="Tailor response"]').click();
 	await expect(page.locator('.tailor-popover')).toBeVisible();
-	await page.locator('.tailor-popover .tailor-cat', { hasText: 'Length' }).click();
-	await page.locator('.tailor-popover .tailor-opt', { hasText: 'Condense' }).click();
+	await page.locator('.tailor-popover .tailor-pill', { hasText: 'Condense' }).click();
+	await page.locator('.tailor-popover .tailor-pill', { hasText: 'Humanize' }).click();
+	await expect(page.locator('.tailor-preview-chain')).toHaveText('Condense + Humanize');
+	await page.locator('.tailor-run-btn').click();
 	await expect(page.locator('.ver-count')).toHaveText('2/2', { timeout: 20_000 });
-	await expect(page.locator('.ver-label')).toHaveText('Condense');
+	await expect(page.locator('.ver-label')).toHaveText('Condense + Humanize');
 
-	// Custom instruction tailor
+	// Re-open on v2: verify inherited pills, conflict auto-swap, undo swap, and daisy-chained Custom tweak
 	await page.locator('.msg[data-msg-index="1"] [aria-label="Tailor response"]').click();
-	await page.locator('.tailor-popover .tailor-cat', { hasText: 'Custom' }).click();
+	const condensePill = page.locator('.tailor-popover .tailor-pill', { hasText: 'Condense' });
+	const expandPill = page.locator('.tailor-popover .tailor-pill', { hasText: 'Expand' });
+	const humanizePill = page.locator('.tailor-popover .tailor-pill', { hasText: 'Humanize' });
+	await expect(condensePill).toHaveClass(/inherited/);
+	await expect(humanizePill).toHaveClass(/inherited/);
+
+	// Clicking opposite (Expand) marks Condense as replaced without dropping Humanize
+	await expandPill.click();
+	await expect(expandPill).toHaveClass(/selected/);
+	await expect(condensePill).toHaveClass(/replaced/);
+	await expect(humanizePill).toHaveClass(/inherited/);
+	await expect(page.locator('.tailor-preview-chain')).toHaveText('Humanize → Expand');
+	await expect(page.locator('.tailor-preview-note')).toContainText('replaces Condense');
+
+	// Toggling Expand back off restores Condense; then add a one-off Custom instruction
+	await expandPill.click();
+	await expect(condensePill).toHaveClass(/inherited/);
 	await page.locator('.tailor-custom-input').fill('Make it rhyme');
-	await page.locator('.tailor-custom-go').click();
+	await expect(page.locator('.tailor-preview-chain')).toHaveText('Condense + Humanize → Custom');
+	await page.locator('.tailor-run-btn').click();
 	await expect(page.locator('.ver-count')).toHaveText('3/3', { timeout: 20_000 });
-	await expect(page.locator('.ver-label')).toHaveText('Custom');
+	await expect(page.locator('.ver-label')).toHaveText('Condense + Humanize → Custom');
 
 	// Switch back to Original (1/3) and verify delete button is hidden on Original
 	await page.getByRole('button', { name: 'Previous version' }).click();
@@ -159,8 +178,10 @@ test('v0.5.0 features: links, clipboard paste, folders, pin/star, search, tailor
 	await page.getByRole('button', { name: '+ Add custom tailor' }).click();
 	await page.locator('.tailor-form input').fill('Haiku');
 	await page.locator('.tailor-form textarea').fill('Rewrite as a 5-7-5 haiku.');
+	await page.locator('.tailor-conflict-picker .tailor-pill', { hasText: 'Format' }).click();
 	await page.locator('.tailor-form .btn-primary').click();
 	await expect(page.locator('.tailor-list')).toContainText('Haiku');
+	await expect(page.locator('.tailor-list')).toContainText('Replaces format');
 
 	await page.locator('.settings-tabs').getByRole('button', { name: 'Storage' }).click();
 	await expect(page.locator('.storage-path')).toBeVisible();

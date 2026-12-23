@@ -54,6 +54,6 @@ export async function POST({ request, params }: { request: Request; params: { id
 		meta.error = extracted.error; // per-file failure — saved anyway so the chip can show why
 	}
 	await saveAttachment(params.id, meta, bytes, extracted.text);
-	await updateConversation(params.id, { attachments: [...(conv.attachments ?? []), meta] });
-	return json({ attachment: meta }, { status: 201 });
+	const updated = await updateConversation(params.id, { attachments: [...(conv.attachments ?? []), meta] });
+	return json({ attachment: meta, updatedAt: updated.updatedAt }, { status: 201 });
 }

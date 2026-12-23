@@ -90,7 +90,22 @@ export async function DELETE({
 		return json({ error: 'versionIndex out of range' }, { status: 400 });
 	}
 
-	const nextVersions = target.versions.filter((_, i) => i !== versionIndex);
+	const deletedParent = target.versions[versionIndex]?.parentVersion;
+	const nextVersions = target.versions
+		.filter((_, i) => i !== versionIndex)
+		.map((v) => {
+			if (v.parentVersion === undefined) return v;
+			if (v.parentVersion === versionIndex) {
+				const copy = { ...v };
+				if (deletedParent !== undefined) copy.parentVersion = deletedParent;
+				else delete copy.parentVersion;
+				return copy;
+			}
+			if (v.parentVersion > versionIndex) {
+				return { ...v, parentVersion: v.parentVersion - 1 };
+			}
+			return v;
+		});
 	const nextTarget: Message = { ...target, versions: nextVersions };
 
 	if (nextVersions.length === 1) {

@@ -40,7 +40,13 @@
 		starredOnly?: boolean;
 		searchQuery?: string;
 		shortcutDisabled?: boolean;
-		onselect: (id: string, targetMessageIndex?: number, terms?: string[]) => void;
+		onselect: (
+			id: string,
+			targetMessageIndex?: number,
+			terms?: string[],
+			phrases?: string[],
+			prefixTerms?: string[]
+		) => void;
 		onnew: (folderId?: string | null) => void;
 		ondelete: (id: string) => void;
 		onpin?: (id: string, pinned: boolean) => void;
@@ -65,11 +71,11 @@
 	let searchTimer: ReturnType<typeof setTimeout> | null = null;
 
 	const searchActive = $derived(searchQuery.trim().length > 0);
+	const isFuzzyOnly = $derived(searchHits.length > 0 && searchHits.every((h) => Boolean(h.fuzzy)));
 
 	async function runSearch(q: string, starred: boolean) {
 		searchAborter?.abort();
-		const trimmed = q.trim();
-		if (!trimmed) {
+		if (!q.trim()) {
 			searchHits = [];
 			searching = false;
 			return;
@@ -78,10 +84,14 @@
 		searchAborter = ac;
 		searching = true;
 		try {
-			const params = new URLSearchParams({ q: trimmed });
+			// Preserve trailing space so the server knows when a word was completed
+			const params = new URLSearchParams({ q: q.trimStart() });
 			if (starred) params.set('starred', 'true');
 			const res = await fetch(`/api/conversations/search?${params.toString()}`, { signal: ac.signal });
-			if (!res.ok) return;
+			if (!res.ok) {
+				if (!ac.signal.aborted) searchHits = [];
+				return;
+			}
 			const data = (await res.json()) as SearchHit[];
 			if (ac.signal.aborted) return;
 			searchHits = data;
@@ -101,7 +111,10 @@
 		const starred = starredOnly;
 		void conversations; // re-sync search hits when a chat is pinned/starred/moved/renamed/deleted
 		void folders;
-		if (searchTimer) clearTimeout(searchTimer);
+		if (searchTimer) {
+			clearTimeout(searchTimer);
+			searchTimer = null;
+		}
 		if (!q.trim()) {
 			searchAborter?.abort();
 			searchHits = [];
@@ -109,10 +122,14 @@
 			return;
 		}
 		searchTimer = setTimeout(() => {
+			searchTimer = null;
 			void runSearch(q, starred);
 		}, 150);
 		return () => {
-			if (searchTimer) clearTimeout(searchTimer);
+			if (searchTimer) {
+				clearTimeout(searchTimer);
+				searchTimer = null;
+			}
 		};
 	});
 
@@ -130,7 +147,13 @@
 	});
 
 	function openHit(hit: SearchHit) {
-		onselect(hit.id, hit.matchType === 'message' ? hit.messageIndex : undefined, hit.matchedTerms);
+		onselect(
+			hit.id,
+			hit.matchType === 'message' ? hit.messageIndex : undefined,
+			hit.matchedTerms,
+			hit.matchedPhrases,
+			hit.prefixTerms
+		);
 	}
 
 	function onSearchKeydown(e: KeyboardEvent) {
@@ -706,7 +729,10 @@
 		{:else if searchHits.length === 0}
 			<div class="sidebar-empty">No matching chats</div>
 		{:else}
-			<ul class="conv-group search-results">
+			{#if isFuzzyOnly}
+				<div class="section-hdr search-fuzzy-note">Closest matches</div>
+			{/if}
+			<ul class="conv-group search-results" class:is-searching={searching}>
 				{#each searchHits as hit, idx (`hit-${hit.id}-${hit.messageIndex ?? 't'}`)}
 					{@const hitMeta = conversations.find((x) => x.id === hit.id) ?? {
 						id: hit.id,
@@ -752,7 +778,11 @@
 										<span class="star-dot" aria-label="Starred">★</span>
 									{/if}
 									<span class="t">
-										{#each splitHighlight(hit.title, hit.matchedTerms) as seg, sIdx (sIdx)}
+										{#each splitHighlight(hit.title, hit.matchedTerms, {
+											wordBoundary: true,
+											phrases: hit.matchedPhrases,
+											prefixTerms: hit.prefixTerms
+										}) as seg, sIdx (sIdx)}
 											{#if seg.hit}<mark class="search-mark">{seg.text}</mark>{:else}{seg.text}{/if}
 										{/each}
 									</span>
@@ -762,7 +792,11 @@
 								{/if}
 								{#if hit.snippet}
 									<span class="search-snippet">
-										{#each splitHighlight(hit.snippet, hit.matchedTerms) as seg, sIdx (sIdx)}
+										{#each splitHighlight(hit.snippet, hit.matchedTerms, {
+											wordBoundary: true,
+											phrases: hit.matchedPhrases,
+											prefixTerms: hit.prefixTerms
+										}) as seg, sIdx (sIdx)}
 											{#if seg.hit}<mark class="search-mark">{seg.text}</mark>{:else}{seg.text}{/if}
 										{/each}
 									</span>

@@ -1,7 +1,7 @@
 {
 	"name": "litechat",
 	"private": true,
-	"version": "0.5.0",
+	"version": "0.5.1",
 	"license": "MIT",
 	"type": "module",
 	"imports": {
@@ -18,7 +18,8 @@
 		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
 		"check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
 		"test:unit": "vitest",
-		"test": "npm run test:unit -- --run"
+		"test": "npm run test:unit -- --run",
+		"readme:shots": "playwright test -c scripts/readme-shots/playwright.config.ts"
 	},
 	"devDependencies": {
 		"@playwright/test": "^1.63.0",

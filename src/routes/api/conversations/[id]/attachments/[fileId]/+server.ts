@@ -37,8 +37,8 @@ export async function DELETE({ params }: { params: { id: string; fileId: string 
 	const hit = await find(params);
 	if (!hit) return json({ error: 'Attachment not found' }, { status: 404 });
 	await deleteAttachment(params.id, hit.meta);
-	await updateConversation(params.id, {
+	const updated = await updateConversation(params.id, {
 		attachments: (hit.conv.attachments ?? []).filter((a) => a.id !== params.fileId)
 	});
-	return json({ ok: true });
+	return json({ ok: true, updatedAt: updated.updatedAt });
 }

@@ -28,7 +28,8 @@
 		ReasoningLevel,
 		Message as ChatMessage,
 		ServerConfig,
-		StorageInfo
+		StorageInfo,
+		TailorSubmitOptions
 	} from '#lib/types.js';
 
 	interface LiveTool {
@@ -59,7 +60,13 @@
 	let starredOnly = $state(false);
 	let searchQuery = $state('');
 	let draftFolderId = $state<string | null>(null);
-	let searchJump = $state<{ index: number; terms: string[]; fading: boolean } | null>(null);
+	let searchJump = $state<{
+		index: number;
+		terms: string[];
+		phrases: string[];
+		prefixTerms: string[];
+		fading: boolean;
+	} | null>(null);
 	let jumpScrollOrigin: number | null = null;
 	let jumpArmed = false;
 	let jumpFadeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -81,9 +88,21 @@
 	let aborter: AbortController | null = null; // in-flight turn; stop() aborts it
 	let sentText = $state(''); // the user's just-sent message, shown before the server round-trip
 	let trimmedNote = $state(''); // transient note (context-trim events, model swaps: orphaned-chat or mid-conversation); cleared on the next send
+	let noteIsOrphanedModel = false;
+	let refreshSeq = 0;
+	let modelPickSeq = 0;
 	let liveText = $state('');
 	let liveReasoning = $state('');
 	let liveTools = $state<LiveTool[]>([]);
+	let livePhase = $state<'waiting' | 'thinking' | 'tools' | 'processing' | 'answering'>('waiting');
+	let livePhaseSeq = $state(0);
+
+	function setLivePhase(next: 'waiting' | 'thinking' | 'tools' | 'processing' | 'answering') {
+		if (livePhase !== next) {
+			livePhase = next;
+			livePhaseSeq++;
+		}
+	}
 	let error = $state('');
 	let showSettings = $state(false);
 	let serversOpen = $state(false);
@@ -202,9 +221,14 @@
 			if (!active) continue;
 			const convId = active.id;
 			const attId = p.meta!.id;
-			void fetch(`/api/conversations/${convId}/attachments/${attId}`, { method: 'DELETE' }).then((res) => {
-				if (!res.ok || !active) return;
-				active = { ...active, attachments: (active.attachments ?? []).filter((a) => a.id !== attId) };
+			void fetch(`/api/conversations/${convId}/attachments/${attId}`, { method: 'DELETE' }).then(async (res) => {
+				if (!res.ok || !active || active.id !== convId) return;
+				const data = (await res.json().catch(() => null)) as { updatedAt?: number } | null;
+				active = {
+					...active,
+					attachments: (active.attachments ?? []).filter((a) => a.id !== attId),
+					...(typeof data?.updatedAt === 'number' ? { updatedAt: data.updatedAt } : {})
+				};
 			});
 		}
 	});
@@ -269,16 +293,26 @@
 				const form = new FormData();
 				form.append('file', toSend);
 				const res = await fetch(`/api/conversations/${convId}/attachments`, { method: 'POST', body: form });
-				const data = (await res.json().catch(() => null)) as { attachment?: AttachmentMeta; error?: string } | null;
+				const data = (await res.json().catch(() => null)) as {
+					attachment?: AttachmentMeta;
+					updatedAt?: number;
+					error?: string;
+				} | null;
 				if (res.ok && data?.attachment) {
 					const meta = data.attachment;
+					const nextUpdatedAt = typeof data.updatedAt === 'number' ? { updatedAt: data.updatedAt } : {};
 					if (meta.state === 'ready') {
 						pending = pending.map((p) => (p.key === key ? { ...p, status: 'ready', isImage: meta.isImage, meta } : p));
-						active = { ...active, attachments: [...(active.attachments ?? []), meta] };
+						if (active?.id === convId) {
+							active = { ...active, attachments: [...(active.attachments ?? []), meta], ...nextUpdatedAt };
+						}
 					} else {
 						// 201 with a per-file failure (unsupported/parse/empty) — the chip
 						// carries the reason; meta is kept so remove() can DELETE the bytes.
 						pending = pending.map((p) => (p.key === key ? { ...p, status: 'error', isImage: false, error: meta.error, meta } : p));
+						if (active?.id === convId && typeof data.updatedAt === 'number') {
+							active = { ...active, updatedAt: data.updatedAt };
+						}
 					}
 				} else {
 					// 400s are per-file (size/type/parse) — the chip carries the reason;
@@ -302,16 +336,21 @@
 		if (p.meta && active) {
 			const convId = active.id;
 			void fetch(`/api/conversations/${convId}/attachments/${p.meta.id}`, { method: 'DELETE' })
-				.then((res) => {
+				.then(async (res) => {
 					if (!res.ok) {
 						// server kept the file — restore the chip, it would otherwise
 						// vanish from the UI while still being stuffed into context
 						pending = [...pending, p];
-						if (active) active = { ...active, attachments: [...(active.attachments ?? []), p.meta!] };
+						if (active?.id === convId) active = { ...active, attachments: [...(active.attachments ?? []), p.meta!] };
 						return;
 					}
-					if (!active) return;
-					active = { ...active, attachments: (active.attachments ?? []).filter((a) => a.id !== p.meta!.id) };
+					if (!active || active.id !== convId) return;
+					const data = (await res.json().catch(() => null)) as { updatedAt?: number } | null;
+					active = {
+						...active,
+						attachments: (active.attachments ?? []).filter((a) => a.id !== p.meta!.id),
+						...(typeof data?.updatedAt === 'number' ? { updatedAt: data.updatedAt } : {})
+					};
 				})
 				.catch(() => (error = 'Couldn’t remove the attachment'));
 		}
@@ -356,12 +395,19 @@
 		jumpArmed = true;
 	}
 
-	function scrollToMessage(index: number, terms: string[] = []) {
+	function scrollToMessage(
+		index: number,
+		terms: string[] = [],
+		phrases: string[] = [],
+		prefixTerms: string[] = []
+	) {
 		clearSearchJump();
-		searchJump = { index, terms, fading: false };
+		searchJump = { index, terms, phrases, prefixTerms, fading: false };
 		void tick().then(() => {
 			requestAnimationFrame(() => {
-				const mark = chatEl?.querySelector(`[data-msg-index="${index}"] .search-jump-mark`) as HTMLElement | null;
+				const mark =
+					(chatEl?.querySelector(`[data-msg-index="${index}"] .search-jump-primary`) as HTMLElement | null) ??
+					(chatEl?.querySelector(`[data-msg-index="${index}"] .search-jump-mark`) as HTMLElement | null);
 				const msgEl = chatEl?.querySelector(`[data-msg-index="${index}"]`) as HTMLElement | null;
 				const target = mark ?? msgEl;
 				if (!target) return;
@@ -371,20 +417,34 @@
 		});
 	}
 
-	async function openConversation(id: string, targetMessageIndex?: number, terms?: string[]) {
+	async function openConversation(
+		id: string,
+		targetMessageIndex?: number,
+		terms?: string[],
+		phrases?: string[],
+		prefixTerms?: string[],
+		force = false
+	) {
 		if (busy) return;
-		if (active?.id === id) {
-			if (targetMessageIndex !== undefined) scrollToMessage(targetMessageIndex, terms ?? []);
+		if (active?.id === id && !force) {
+			if (targetMessageIndex !== undefined) scrollToMessage(targetMessageIndex, terms ?? [], phrases ?? [], prefixTerms ?? []);
 			return;
 		}
 		clearSearchJump();
 		if (targetMessageIndex !== undefined) {
-			searchJump = { index: targetMessageIndex, terms: terms ?? [], fading: false };
+			searchJump = {
+				index: targetMessageIndex,
+				terms: terms ?? [],
+				phrases: phrases ?? [],
+				prefixTerms: prefixTerms ?? [],
+				fading: false
+			};
 		}
 		active = await api<Conversation>(`/api/conversations/${id}`);
 		externalUpdateNote = false;
 		setHash(id);
 		trimmedNote = '';
+		noteIsOrphanedModel = false;
 		webOn = active.webTools ?? true;
 		reasoningLevel = active.reasoning ?? 'medium';
 		if (active.model && activeSrv?.models.includes(active.model)) {
@@ -399,10 +459,8 @@
 			// selection — a switch that never generated anything isn't "used".
 			// "isn't on the current server" always refers to the picker's
 			// selection (that's why this branch fired).
-			trimmedNote =
-				active.lastModel && active.lastModel !== active.model
-					? `This chat's last turn used ${active.lastModel} — ${active.model} isn't on the current server, switched to ${model || 'no model'}.`
-					: `This chat used ${active.model}, which isn't on the current server — switched to ${model || 'no model'}.`;
+			trimmedNote = orphanedModelNote(active, model);
+			noteIsOrphanedModel = true;
 			void probeModel(model);
 		}
 	}
@@ -585,6 +643,12 @@
 		});
 	}
 
+	function orphanedModelNote(conv: Conversation, nextModel: string): string {
+		return conv.lastModel && conv.lastModel !== conv.model
+			? `This chat's last turn used ${conv.lastModel} — ${conv.model} isn't on the current server, switched to ${nextModel || 'no model'}.`
+			: `This chat used ${conv.model}, which isn't on the current server — switched to ${nextModel || 'no model'}.`;
+	}
+
 	// Pill seed: this server's last pick if it's still on the model list, else
 	// the first model (lastModel can outlive a /models refresh that dropped it).
 	function seedModel(srv: ServerConfig | null) {
@@ -592,25 +656,32 @@
 	}
 
 	function chooseModel(m: string) {
+		modelPickSeq++;
 		model = m;
 		// Mid-conversation model swap: if the generated history came from a
 		// different model, say so (mirrors the orphaned-chat note in
 		// openConversation). Quotes lastModel — the model that actually produced
 		// the last turn — not the picker's previous selection. Fresh chats and
 		// un-stamped old chats stay silent.
-		if (active && active.messages.length && active.lastModel && active.lastModel !== m)
+		if (active && active.messages.length && active.lastModel && active.lastModel !== m) {
 			trimmedNote = `This chat used ${active.lastModel} — switched to ${m}.`;
+			noteIsOrphanedModel = false;
+		}
 		// touch: false — a model pick is housekeeping, not activity: the
 		// conversation keeps its last-activity time and sidebar position.
 		if (active) void updateConversation({ model: m, touch: false });
 		void probeModel(m);
 		// Remember the pick per server so a refresh doesn't bounce the pill back to
 		// models[0] (and re-probe a model that's already known).
-		if (config && activeSrv)
+		if (config && activeSrv) {
+			const srvId = activeSrv.id;
+			const updatedServers = config.servers.map((s) => (s.id === srvId ? { ...s, lastModel: m } : s));
+			config = { ...config, servers: updatedServers };
 			void api('/api/config', {
 				method: 'PUT',
-				body: JSON.stringify({ servers: config.servers.map((s) => (s.id === activeSrv.id ? { ...s, lastModel: m } : s)) })
+				body: JSON.stringify({ servers: updatedServers })
 			}).catch(() => {});
+		}
 	}
 
 	// Reasoning-effort discovery: fire-and-forget for a model with no recorded
@@ -670,9 +741,12 @@
 		versionSlack = 0;
 		error = '';
 		trimmedNote = '';
+		noteIsOrphanedModel = false;
 		liveText = '';
 		liveReasoning = '';
 		liveTools = [];
+		livePhase = 'waiting';
+		livePhaseSeq = 0;
 		streaming = true;
 		sentText = text; // show it instantly; the post-stream re-read replaces it
 		const history = active.messages; // excludes the new user message; the server appends it
@@ -699,20 +773,39 @@
 				throw new Error(`${res.status}${body ? ` ${body}` : ''}${hint}`);
 			}
 			await readSse(res.body!, (event, payload) => {
-				if (event === 'token') liveText += String(payload.content ?? '');
-				else if (event === 'reasoning') liveReasoning += String(payload.content ?? '');
-				else if (event === 'tool_call') liveTools = [...liveTools, payload as unknown as LiveTool];
-				else if (event === 'tool_result')
+				if (event === 'token') {
+					const chunk = String(payload.content ?? '');
+					liveText += chunk;
+					if (chunk.trim().length > 0 || liveText.trim().length > 0) {
+						setLivePhase('answering');
+					}
+				} else if (event === 'reasoning') {
+					const chunk = String(payload.content ?? '');
+					if (chunk) {
+						if (liveReasoning && livePhase !== 'thinking' && !liveReasoning.endsWith('\n\n')) {
+							liveReasoning += '\n\n';
+						}
+						liveReasoning += chunk;
+						setLivePhase('thinking');
+					}
+				} else if (event === 'tool_call') {
+					liveTools = [...liveTools, payload as unknown as LiveTool];
+					setLivePhase('tools');
+				} else if (event === 'tool_result') {
 					liveTools = liveTools.map((t) =>
 						t.id === payload.id ? { ...t, summary: String(payload.summary ?? '') } : t
 					);
-				else if (event === 'context') {
+					if (liveTools.every((t) => Boolean(t.summary))) {
+						setLivePhase('processing');
+					}
+				} else if (event === 'context') {
 					const notes: string[] = [];
 					const trimmed = Number(payload.trimmed ?? 0);
 					if (trimmed)
 						notes.push(`Trimmed ${trimmed} older message${trimmed === 1 ? '' : 's'} to fit the context window`);
 					if (payload.docsTruncated) notes.push('Attached documents were truncated to fit the context window');
 					trimmedNote = notes.join(' · ');
+					noteIsOrphanedModel = false;
 				} else if (event === 'error') error = String(payload.message ?? 'Error');
 			});
 			await finalize(text);
@@ -737,8 +830,21 @@
 				});
 				for (const t of liveTools)
 					mirrored.push({ role: 'tool', tool_call_id: t.id, name: t.name, content: 'Stopped.' } as ChatMessage);
+				const convId = active.id;
 				active = { ...active, messages: [...active.messages, ...mirrored] };
 				await finalize(text, true).catch(() => {});
+				// The server finishes persisting the stopped exchange asynchronously;
+				// sync updatedAt shortly after so focus checks don't flag our own stop
+				// as an external disk edit.
+				setTimeout(() => {
+					void api<Conversation>(`/api/conversations/${convId}`)
+						.then((disk) => {
+							if (active?.id === convId && disk.updatedAt > active.updatedAt) {
+								active = { ...active, updatedAt: disk.updatedAt };
+							}
+						})
+						.catch(() => {});
+				}, 500);
 			} else {
 				error = e instanceof Error ? e.message : String(e);
 				// The server may just have recorded evidence (a vision `false` from a
@@ -753,6 +859,8 @@
 			liveText = '';
 			liveReasoning = '';
 			liveTools = [];
+			livePhase = 'waiting';
+			livePhaseSeq = 0;
 		}
 	}
 
@@ -760,10 +868,7 @@
 		aborter?.abort();
 	}
 
-	async function tailorMessage(
-		messageIndex: number,
-		opts: { presetId?: string; label: string; customInstruction?: string }
-	) {
+	async function tailorMessage(messageIndex: number, opts: TailorSubmitOptions) {
 		if (busy || !active || !model) return;
 		const convId = active.id;
 		error = '';
@@ -784,7 +889,9 @@
 					conversationId: convId,
 					messageIndex,
 					model,
-					...(opts.presetId ? { presetId: opts.presetId } : {}),
+					presetIds: opts.presetIds,
+					keepTailors: opts.keepTailors,
+					reset: opts.reset,
 					...(opts.customInstruction ? { customInstruction: opts.customInstruction } : {}),
 					reasoning: reasoningLevel
 				}),
@@ -824,13 +931,21 @@
 											createdAt: active.updatedAt
 										}
 									];
+						const singlePresetId =
+							opts.resolvedTailors.length === 1 ? opts.resolvedTailors[0].presetId : undefined;
+						const customTexts = opts.resolvedTailors
+							.map((t) => t.customInstruction?.trim())
+							.filter((x): x is string => Boolean(x));
+						const summaryCustom = customTexts.length > 0 ? customTexts.join(' → ') : undefined;
 						const nextVersions = [
 							...existingVersions,
 							{
 								content: partial,
 								label: opts.label,
-								...(opts.presetId ? { presetId: opts.presetId } : {}),
-								...(opts.customInstruction ? { customInstruction: opts.customInstruction } : {}),
+								...(singlePresetId ? { presetId: singlePresetId } : {}),
+								...(summaryCustom ? { customInstruction: summaryCustom } : {}),
+								tailors: opts.resolvedTailors,
+								parentVersion: opts.parentVersion,
 								model,
 								...(tailoring?.liveReasoning ? { reasoning: tailoring.liveReasoning } : {}),
 								createdAt: Date.now()
@@ -944,11 +1059,20 @@
 					() => null
 				);
 				const title = t?.title || text.slice(0, 48);
-				await api(`/api/conversations/${convId}`, { method: 'PUT', body: JSON.stringify({ title }) });
-				if (active?.id === convId) active = { ...active, title };
+				const updated = await api<Conversation>(`/api/conversations/${convId}`, {
+					method: 'PUT',
+					body: JSON.stringify({ title, touch: false })
+				});
+				if (active?.id === convId) active = { ...active, title: updated.title, updatedAt: updated.updatedAt };
 				void refreshList();
 			})().catch(() => {});
 		await refreshList();
+		if (keepLive && active?.id === convId) {
+			const meta = conversations.find((c) => c.id === convId);
+			if (meta && meta.updatedAt > active.updatedAt) {
+				active = { ...active, updatedAt: meta.updatedAt };
+			}
+		}
 		void refreshConfig();
 	}
 
@@ -1002,15 +1126,41 @@
 
 	// The Servers flow (required gate or the sidebar panel) persists a new config
 	// and hands back the server's fresh response — assign it, re-seed the model
-	// if the active server's list no longer holds it, and re-probe.
-	function onServersChanged(cfg: AppConfig) {
+	// if the active server's list no longer holds it, refresh live models when
+	// activating an existing server, and re-probe.
+	async function onServersChanged(cfg: AppConfig) {
+		const prevConfig = config;
+		const prevActiveId = prevConfig?.activeServerId ?? null;
+		const nextActiveId = cfg.activeServerId;
+		const switchedToExistingServer =
+			nextActiveId !== null &&
+			nextActiveId !== prevActiveId &&
+			Boolean(prevConfig?.servers.some((s) => s.id === nextActiveId));
+
+		const seq = ++refreshSeq;
 		config = cfg;
-		if (activeSrv && !activeSrv.models.includes(model)) model = seedModel(activeSrv);
-		void probeModel(model);
+		if (activeSrv) {
+			if (switchedToExistingServer && !active?.model) {
+				model = seedModel(activeSrv);
+			} else if (!model || !activeSrv.models.includes(model)) {
+				model = seedModel(activeSrv);
+			}
+		}
 		void enterApp();
 		// persist the whole config (the PUT inherits stored keys by id); a failed
 		// write leaves the local state as-is — the panel can retry
-		void api('/api/config', { method: 'PUT', body: JSON.stringify(cfg) }).catch(() => {});
+		try {
+			await api('/api/config', { method: 'PUT', body: JSON.stringify(cfg) });
+		} catch {
+			if (model) void probeModel(model);
+			return;
+		}
+		if (seq !== refreshSeq) return;
+		if (switchedToExistingServer) {
+			void refreshActiveServerModels(nextActiveId);
+		} else if (model) {
+			void probeModel(model);
+		}
 	}
 
 	function onConfigSaved(cfg: AppConfig) {
@@ -1062,7 +1212,9 @@
 		if (jump !== null) {
 			void tick().then(() => {
 				requestAnimationFrame(() => {
-					const mark = chatEl?.querySelector(`[data-msg-index="${jump.index}"] .search-jump-mark`) as HTMLElement | null;
+					const mark =
+						(chatEl?.querySelector(`[data-msg-index="${jump.index}"] .search-jump-primary`) as HTMLElement | null) ??
+						(chatEl?.querySelector(`[data-msg-index="${jump.index}"] .search-jump-mark`) as HTMLElement | null);
 					const msgEl = chatEl?.querySelector(`[data-msg-index="${jump.index}"]`) as HTMLElement | null;
 					const target = mark ?? msgEl;
 					if (!target) return;
@@ -1111,45 +1263,69 @@
 		}
 	}
 
-	async function refreshModelCacheIfEmpty(srv: ServerConfig | null) {
-		if (!srv || srv.models.length > 0 || !config) return;
+	async function refreshActiveServerModels(serverId: string) {
+		const seq = ++refreshSeq;
+		const pickAtStart = modelPickSeq;
 		try {
-			const res = await fetch('/api/servers/validate', {
+			const res = await fetch('/api/servers/refresh', {
 				method: 'POST',
 				headers: { 'content-type': 'application/json' },
-				body: JSON.stringify({ baseUrl: srv.baseUrl, serverId: srv.id })
+				body: JSON.stringify({ serverId })
 			});
 			if (!res.ok) return;
 			const data = (await res.json()) as {
-				models?: string[];
-				modelContext?: Record<string, number>;
-				vision?: Record<string, boolean>;
+				refreshed?: boolean;
+				server?: ServerConfig;
 			};
-			if (!Array.isArray(data.models) || !data.models.length || !config) return;
-			const updatedServers = config.servers.map((s) =>
-				s.id === srv.id
-					? {
-							...s,
-							models: data.models!,
-							...(data.modelContext ? { modelContext: data.modelContext } : {}),
-							...(data.vision ? { vision: data.vision } : {})
+			if (!data.refreshed || !data.server) return;
+			if (seq !== refreshSeq || !config || config.activeServerId !== serverId) return;
+
+			const freshSrv = data.server;
+			config = {
+				...config,
+				servers: config.servers.map((s) =>
+					s.id === serverId
+						? {
+								...s,
+								models: freshSrv.models,
+								modelContext: freshSrv.modelContext,
+								vision: freshSrv.vision
+							}
+						: s
+				)
+			};
+
+			const updatedSrv = config.servers.find((s) => s.id === serverId) ?? null;
+			if (!updatedSrv) return;
+
+			if (modelPickSeq === pickAtStart && !busy) {
+				if (active?.model) {
+					if (updatedSrv.models.includes(active.model)) {
+						model = active.model;
+						if (noteIsOrphanedModel) {
+							trimmedNote = '';
+							noteIsOrphanedModel = false;
 						}
-					: s
-			);
-			const freshCfg = await api<AppConfig>('/api/config', {
-				method: 'PUT',
-				body: JSON.stringify({ servers: updatedServers })
-			});
-			config = freshCfg;
-			const updatedSrv = freshCfg.servers.find((s) => s.id === freshCfg.activeServerId) ?? null;
-			model = seedModel(updatedSrv);
-			if (model) void probeModel(model);
+					} else if (!model || !updatedSrv.models.includes(model)) {
+						model = seedModel(updatedSrv);
+						trimmedNote = orphanedModelNote(active, model);
+						noteIsOrphanedModel = true;
+					}
+				} else {
+					model = seedModel(updatedSrv);
+				}
+			}
+
+			if (model && updatedSrv.models.includes(model)) {
+				void probeModel(model);
+			}
 		} catch {
-			// offline — ignore
+			// offline or unreachable — keep cached models silently
 		}
 	}
 
 	async function onStorageSwitched(res: { storage: StorageInfo; config: AppConfig | null }) {
+		refreshSeq++;
 		storage = res.storage;
 		config = res.config;
 		if (res.config) {
@@ -1166,6 +1342,7 @@
 		active = null;
 		pending = [];
 		trimmedNote = '';
+		noteIsOrphanedModel = false;
 		error = '';
 		externalUpdateNote = false;
 		starredOnly = false;
@@ -1177,8 +1354,7 @@
 			model = seedModel(srv);
 			if (srv) {
 				await Promise.all([refreshList().catch(() => {}), refreshFolders().catch(() => {})]);
-				if (srv.models.length === 0) void refreshModelCacheIfEmpty(srv);
-				else if (model) void probeModel(model);
+				void refreshActiveServerModels(srv.id);
 			}
 		}
 	}
@@ -1320,14 +1496,11 @@
 
 	onMount(() => {
 		// Config arrived with the page data (load in +page.ts). The pill seeds from
-		// the active server's last pick (or its first model on a fresh server).
+		// the active server's last pick (or its first model on a fresh server), then
+		// refreshes the active server's live model list in the background.
 		if (!needsServer && storage?.available !== false) {
 			model = seedModel(activeSrv);
-			if (activeSrv && activeSrv.models.length === 0) {
-				void refreshModelCacheIfEmpty(activeSrv);
-			} else {
-				void probeModel(model);
-			}
+			if (activeSrv) void refreshActiveServerModels(activeSrv.id);
 			void enterApp();
 		}
 	});
@@ -1454,7 +1627,7 @@
 			{#if externalUpdateNote && active}
 				<div class="sync-banner">
 					<span>This chat was updated on disk</span>
-					<button class="btn-ghost small" onclick={() => active && void openConversation(active.id)}>Reload</button>
+					<button class="btn-ghost small" onclick={() => active && void openConversation(active.id, undefined, undefined, undefined, undefined, true)}>Reload</button>
 					<button class="icon-btn" onclick={() => (externalUpdateNote = false)} aria-label="Dismiss">✕</button>
 				</div>
 			{/if}
@@ -1499,6 +1672,12 @@
 								highlightTerms={item.messageIndex !== null && searchJump?.index === item.messageIndex
 									? searchJump.terms
 									: undefined}
+								highlightPhrases={item.messageIndex !== null && searchJump?.index === item.messageIndex
+									? searchJump.phrases
+									: undefined}
+								highlightPrefixTerms={item.messageIndex !== null && searchJump?.index === item.messageIndex
+									? searchJump.prefixTerms
+									: undefined}
 								highlightFading={Boolean(
 									item.messageIndex !== null && searchJump?.index === item.messageIndex && searchJump.fading
 								)}
@@ -1532,6 +1711,9 @@
 							<Message
 								message={{ role: 'assistant', content: liveText, reasoning: liveReasoning }}
 								tools={liveTools}
+								phase={livePhase}
+								phaseSeq={livePhaseSeq}
+								thinkingVerbThemes={config?.thinkingVerbThemes}
 								live
 							/>
 						{/if}
@@ -1640,6 +1822,7 @@
 				searchQuery = '';
 				starredOnly = false;
 				trimmedNote = '';
+				noteIsOrphanedModel = false;
 				externalUpdateNote = false;
 				setHash(null);
 			}}

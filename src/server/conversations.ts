@@ -4,13 +4,40 @@ import { randomUUID } from 'node:crypto';
 import type { Conversation, ConversationMeta, ReasoningLevel } from '#lib/types.js';
 import { getConversationsDir, writeJsonAtomic } from './storage.js';
 
+export type ConversationChangeEvent =
+	| { type: 'upsert'; conv: Conversation; mtimeMs?: number }
+	| { type: 'delete'; id: string };
+
+const changeListeners: ((ev: ConversationChangeEvent) => void)[] = [];
+export function onConversationChange(fn: (ev: ConversationChangeEvent) => void): void {
+	changeListeners.push(fn);
+}
+
+function notifyConversationChange(ev: ConversationChangeEvent): void {
+	for (const fn of changeListeners) {
+		try {
+			fn(ev);
+		} catch {
+			/* listener errors must not break persistence */
+		}
+	}
+}
+
 function fileFor(id: string): string {
 	if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(id)) throw new Error(`Invalid conversation id: ${id}`);
 	return path.join(getConversationsDir(), `${id}.json`);
 }
 
 async function write(conv: Conversation): Promise<void> {
-	await writeJsonAtomic(fileFor(conv.id), conv);
+	const dest = fileFor(conv.id);
+	await writeJsonAtomic(dest, conv);
+	let mtimeMs: number | undefined;
+	try {
+		mtimeMs = (await fs.stat(dest)).mtimeMs;
+	} catch {
+		/* fallback: next sync will stat */
+	}
+	notifyConversationChange({ type: 'upsert', conv, mtimeMs });
 }
 
 export async function listConversations(): Promise<ConversationMeta[]> {
@@ -106,4 +133,5 @@ export async function deleteConversation(id: string): Promise<void> {
 	await fs.unlink(fileFor(id)).catch(() => {});
 	// attachments live in a per-conversation dir; the JSON filter above ignores it
 	await fs.rm(path.join(getConversationsDir(), id), { recursive: true, force: true }).catch(() => {});
+	notifyConversationChange({ type: 'delete', id });
 }

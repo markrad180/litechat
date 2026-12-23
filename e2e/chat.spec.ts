@@ -64,8 +64,10 @@ test('chat lifecycle: stream, title, stop, persist, attachments, layout', async 
 	// reload: history and titles persist
 	await page.reload();
 	await page.locator('.conv-list').getByText('E2E: What is the capital of F').click();
+	await expect(page.locator('.thread').getByText('What is the capital of France?')).toBeVisible();
 	await expect(page.getByText('tok0')).toBeVisible();
 	await page.locator('.conv-list').getByText('E2E: Tell me a long story').click();
+	await expect(page.locator('.thread').getByText('Tell me a long story')).toBeVisible();
 	await expect(page.getByText(/tok\d/).first()).toBeVisible();
 
 	// attachments: the chip reaches ready and is consumed by the next send

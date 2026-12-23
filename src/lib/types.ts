@@ -34,22 +34,45 @@ export interface AttachmentMeta {
 	createdAt: number;
 }
 
-export type TailorCategory = 'length' | 'format' | 'tone' | 'custom';
+export type TailorCategory = 'length' | 'format' | 'tone' | 'style' | 'custom';
+export type TailorConflictGroup = 'length' | 'format' | 'tone';
 
 export interface TailorPreset {
 	id: string; // built-in slug (e.g. 'humanize') or uuid for custom presets
 	label: string; // trimmed, 1..32 chars
 	description?: string; // short UI hint
 	category?: TailorCategory;
+	conflictGroup?: TailorConflictGroup; // mutually exclusive axis; undefined = freely stackable
 	prompt: string; // trimmed, 1..2000 chars
 	builtIn?: boolean;
 }
 
+export interface AppliedTailor {
+	presetId?: string; // set for built-in or saved custom preset
+	label: string; // display label (preset label, or 'Custom' for one-off)
+	customInstruction?: string; // raw one-off custom text
+	prompt?: string; // snapshot of resolved instruction (resilient if a custom preset is edited/deleted later)
+	conflictGroup?: TailorConflictGroup;
+	step: number; // 1-based daisy-chain turn; simultaneous selections share the same step
+}
+
+export interface TailorSubmitOptions {
+	presetIds: string[];
+	customInstruction?: string;
+	keepTailors: AppliedTailor[];
+	reset: boolean;
+	label: string;
+	resolvedTailors: AppliedTailor[];
+	parentVersion: number;
+}
+
 export interface MessageVersion {
 	content: string;
-	label: string; // 'Original', preset label, or 'Custom'
-	presetId?: string;
-	customInstruction?: string; // raw one-off custom text (for hover tooltip)
+	label: string; // 'Original', preset label, 'Expand + Bullet', 'Bullet → Expand', etc.
+	presetId?: string; // single-preset shorthand (backward compatible)
+	customInstruction?: string; // one-off custom text (for hover tooltip & legacy compatibility)
+	tailors?: AppliedTailor[]; // full active tailor stack for this version (absent on Original)
+	parentVersion?: number; // index of version this was tailored from (0 = Original)
 	model?: string;
 	reasoning?: string;
 	reasoningLevel?: ReasoningLevel;
@@ -129,8 +152,11 @@ export interface SearchHit {
 	starred?: boolean;
 	matchType: 'title' | 'message';
 	messageIndex?: number; // exact index in Conversation.messages
-	snippet?: string; // ~120-char excerpt centered around first match
-	matchedTerms: string[]; // lowercased unique query terms for safe client highlighting
+	snippet?: string; // ~120-char excerpt centered around best phrase/cluster match
+	matchedTerms: string[]; // lowercased unique matched terms for safe client highlighting
+	matchedPhrases?: string[]; // matched contiguous phrases for prioritized highlighting & jump scroll
+	prefixTerms?: string[]; // terms matched as prefixes (word-start boundary only; others require whole word)
+	fuzzy?: boolean; // true when hit came from typo-tolerant / relaxed fallback
 }
 
 // One LLM server. Capability records are per-server: the same model id on two
@@ -150,6 +176,18 @@ export interface ServerConfig {
 
 export type ThreadWidth = 'narrow' | 'fit' | 'wide';
 
+export type ThinkingVerbThemeId =
+	| 'culinary'
+	| 'science'
+	| 'craft'
+	| 'exploration'
+	| 'whimsical'
+	| 'nature'
+	| 'tech'
+	| 'magic'
+	| 'scifi'
+	| 'games';
+
 export interface AppConfig {
 	servers: ServerConfig[];
 	activeServerId: string | null; // null = unconfigured (drives the server flow)
@@ -160,6 +198,7 @@ export interface AppConfig {
 	composerHeight?: number; // px; 0/missing = auto-grow
 	contextReserve?: number; // fraction of the context window reserved for output, 0..1 (default 0.11); universal, not per-server
 	customTailors?: TailorPreset[];
+	thinkingVerbThemes?: ThinkingVerbThemeId[]; // missing = all themes enabled
 }
 
 export interface StorageInfo {

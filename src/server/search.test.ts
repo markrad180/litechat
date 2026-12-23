@@ -2,7 +2,14 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { invalidateSearchCache, searchConversations } from './search.js';
+import { createConversation, deleteConversation, updateConversation } from './conversations.js';
+import {
+	editDistanceBounded,
+	invalidateSearchCache,
+	makeSnippet,
+	parseQuery,
+	searchConversations
+} from './search.js';
 
 describe('searchConversations', () => {
 	let tmpDir: string;
@@ -39,20 +46,20 @@ describe('searchConversations', () => {
 		rmSync(tmpDir, { recursive: true, force: true });
 	});
 
-	it('ranks hits across all 4 tiers and enforces AND semantics', async () => {
-		// Tier 4: title startsWith full query
+	it('ranks hits across title, message, and title+message tiers and enforces AND semantics', async () => {
+		// Title startsWith full query
 		writeConv('t4', {
 			title: 'Svelte runes guide',
 			updatedAt: 10,
 			messages: [{ role: 'user', content: 'hi' }]
 		});
-		// Tier 3: all terms in title (not prefix)
+		// All terms in title (not phrase/prefix)
 		writeConv('t3', {
 			title: 'Deep dive into runes with Svelte',
 			updatedAt: 20,
 			messages: [{ role: 'user', content: 'hi' }]
 		});
-		// Tier 2: single message has all terms (pick most recent message index 2)
+		// Single message has all terms (pick most recent message index 2 on tie)
 		writeConv('t2', {
 			title: 'Frontend notes',
 			updatedAt: 30,
@@ -62,7 +69,7 @@ describe('searchConversations', () => {
 				{ role: 'assistant', content: 'latest svelte runes explanation' }
 			]
 		});
-		// Tier 1: terms split across title + messages
+		// Title + single message combine to cover all terms
 		writeConv('t1', {
 			title: 'Svelte discussion',
 			updatedAt: 40,
@@ -83,14 +90,249 @@ describe('searchConversations', () => {
 		expect(hits[2].snippet).toContain('latest svelte runes explanation');
 	});
 
-	it('handles regex special characters (c++, $state, foo(bar)) without crashing', async () => {
+	it('enforces word boundaries so multi-word queries do not match mid-word substrings', async () => {
+		writeConv('exact', {
+			title: 'UI Tweaks',
+			updatedAt: 10,
+			messages: [{ role: 'user', content: 'How do I add a dark mode toggle?' }]
+		});
+		writeConv('model-noise', {
+			title: 'Local LLM setup',
+			updatedAt: 999999,
+			messages: [{ role: 'user', content: 'Run the local model with a dark color scheme' }]
+		});
+		writeConv('remodel-noise', {
+			title: 'Home ideas',
+			updatedAt: 999999,
+			messages: [{ role: 'user', content: 'Should we remodel the dark kitchen?' }]
+		});
+		writeConv('sidebar-noise', {
+			title: 'Layout',
+			updatedAt: 999999,
+			messages: [{ role: 'user', content: 'Improve the search box inside the sidebar' }]
+		});
+
+		const darkHits = await searchConversations({ query: 'dark mode' });
+		expect(darkHits.map((h) => h.id)).toEqual(['exact']);
+		expect(darkHits[0].matchedPhrases).toEqual(['dark mode']);
+
+		// "bar" must never match "sidebar"
+		expect(await searchConversations({ query: 'search bar' })).toEqual([]);
+	});
+
+	it('eliminates far-apart cross-message scatter while allowing adjacent Q&A turn pairs', async () => {
+		// Scattered across unrelated turns (neither word in title) -> must NOT match
+		writeConv('scattered', {
+			title: 'Random chat',
+			updatedAt: 500,
+			messages: [
+				{ role: 'user', content: 'Let us configure nginx first.' },
+				{ role: 'assistant', content: 'Sure, check /etc/nginx.' },
+				{ role: 'user', content: 'Now let us cook dinner.' },
+				{ role: 'assistant', content: 'Try roasting vegetables.' },
+				{ role: 'user', content: 'Wait what does proxy_pass mean?' },
+				{ role: 'assistant', content: 'It forwards requests upstream.' }
+			]
+		});
+		// Adjacent user + assistant turn (with a hidden tool call between them!) -> SHOULD match
+		writeConv('qa-pair', {
+			title: 'Server help',
+			updatedAt: 100,
+			messages: [
+				{ role: 'user', content: 'How do I configure nginx?' },
+				{ role: 'tool', name: 'web_search', content: 'ignored tool output' },
+				{ role: 'assistant', content: 'Add a proxy_pass directive inside your location block.' }
+			]
+		});
+
+		const hits = await searchConversations({ query: 'nginx proxy_pass' });
+		expect(hits.map((h) => h.id)).toEqual(['qa-pair']);
+		expect(hits[0].matchType).toBe('message');
+		expect(hits[0].snippet).toContain('proxy_pass');
+	});
+
+	it('ranks exact phrase above tight proximity above distant words regardless of recency', async () => {
+		const farFiller = 'word '.repeat(80);
+		writeConv('far', {
+			title: 'Notes A',
+			updatedAt: 9000,
+			messages: [{ role: 'assistant', content: `Mentioning dark early. ${farFiller} And mode way later.` }]
+		});
+		writeConv('close', {
+			title: 'Notes B',
+			updatedAt: 5000,
+			messages: [{ role: 'assistant', content: 'Toggle the mode between light and dark easily.' }]
+		});
+		writeConv('phrase', {
+			title: 'Notes C',
+			updatedAt: 1000,
+			messages: [{ role: 'assistant', content: 'Enable dark mode in system preferences.' }]
+		});
+
+		const hits = await searchConversations({ query: 'dark mode' });
+		expect(hits.map((h) => h.id)).toEqual(['phrase', 'close', 'far']);
+	});
+
+	it('supports strict quoted phrases, smart quotes, mixed queries, and unclosed quotes while typing', async () => {
+		writeConv('exact-phrase', {
+			title: 'Theme guide',
+			updatedAt: 10,
+			messages: [{ role: 'assistant', content: 'Use dark mode with Tailwind utility classes.' }]
+		});
+		writeConv('hyphen-phrase', {
+			title: 'CSS tips',
+			updatedAt: 15,
+			messages: [{ role: 'assistant', content: 'Add dark-mode support using Tailwind.' }]
+		});
+		writeConv('non-adjacent', {
+			title: 'Theme notes',
+			updatedAt: 50,
+			messages: [{ role: 'assistant', content: 'Switch the mode to dark when using Tailwind.' }]
+		});
+		writeConv('plural-only', {
+			title: 'Modes',
+			updatedAt: 60,
+			messages: [{ role: 'assistant', content: 'There are multiple modes available.' }]
+		});
+
+		// Strict closed quoted phrase excludes non-adjacent order
+		const strict = await searchConversations({ query: '"dark mode"' });
+		expect(strict.map((h) => h.id).sort()).toEqual(['exact-phrase', 'hyphen-phrase']);
+
+		// Curly / smart quotes behave identically
+		const curly = await searchConversations({ query: '“dark mode” tailwind' });
+		expect(curly.map((h) => h.id).sort()).toEqual(['exact-phrase', 'hyphen-phrase']);
+
+		// Unclosed quote mid-typing allows prefix on trailing word
+		const typing = await searchConversations({ query: '"dark mod' });
+		expect(typing.map((h) => h.id).sort()).toEqual(['exact-phrase', 'hyphen-phrase']);
+		expect(typing[0].prefixTerms).toContain('mod');
+
+		// Single-word quoted phrase is strictly exact (does not match plural "modes")
+		const exactSingle = await searchConversations({ query: '"mode"' });
+		expect(exactSingle.map((h) => h.id)).not.toContain('plural-only');
+		expect(exactSingle.map((h) => h.id)).toContain('exact-phrase');
+
+		// Closed quote with typo stays strict (no fuzzy rescue inside quotes)
+		expect(await searchConversations({ query: '"drak mode"' })).toEqual([]);
+	});
+
+	it('handles live type-ahead prefixes without breaking multi-word precision', async () => {
+		writeConv('runes', {
+			title: 'Svelte runes guide',
+			updatedAt: 10,
+			messages: [{ role: 'user', content: 'Explain runes' }]
+		});
+		writeConv('components', {
+			title: 'Frontend',
+			updatedAt: 20,
+			messages: [{ role: 'user', content: 'Building reusable components in Svelte' }]
+		});
+		writeConv('run', {
+			title: 'CLI',
+			updatedAt: 30,
+			messages: [{ role: 'user', content: 'How to run Svelte locally' }]
+		});
+
+		// Typing `svelte run` catches both exact `run` and contiguous phrase prefix `svelte runes`
+		const mid = await searchConversations({ query: 'svelte run' });
+		expect(mid.map((h) => h.id)).toContain('run');
+		expect(mid.map((h) => h.id)).toContain('runes');
+
+		// Typing `svelte comp` (0 exact hits for `comp`) falls through to last-word prefix
+		const comp = await searchConversations({ query: 'svelte comp' });
+		expect(comp.map((h) => h.id)).toEqual(['components']);
+
+		// Trailing space signals completed word -> `svelte run ` does NOT prefix-match `runes`
+		const completed = await searchConversations({ query: 'svelte run ' });
+		expect(completed.map((h) => h.id)).toEqual(['run']);
+	});
+
+	it('handles user errors: typos, diacritics, punctuation, plurals, compounds, and filler stopwords', async () => {
+		writeConv('svelte-runes', {
+			title: 'Svelte 5',
+			messages: [{ role: 'assistant', content: 'Svelte runes replace reactive labels cleanly.' }]
+		});
+		writeConv('svelte-rules', {
+			title: 'Linting',
+			messages: [{ role: 'assistant', content: 'Svelte rules for ESLint.' }]
+		});
+		writeConv('k8s', {
+			title: 'Infra',
+			messages: [{ role: 'assistant', content: 'Deploy pods on Kubernetes clusters.' }]
+		});
+		writeConv('cafe', {
+			title: 'Coffee',
+			messages: [{ role: 'assistant', content: 'Best Café Latté recipe in town.' }]
+		});
+		writeConv('sveltekit', {
+			title: 'Framework',
+			messages: [{ role: 'assistant', content: 'Routing in SvelteKit is file-based.' }]
+		});
+		writeConv('dark-mode', {
+			title: 'Appearance',
+			messages: [{ role: 'assistant', content: 'Enable dark mode in settings.' }]
+		});
+		writeConv('car', {
+			title: 'Vehicles',
+			messages: [{ role: 'assistant', content: 'Fast red car on the highway.' }]
+		});
+
+		// 1. Typo rescue (transposition): targets ONLY the missing typo term, not `svelte rules`
+		const typo = await searchConversations({ query: 'svlete runes' });
+		expect(typo.map((h) => h.id)).toEqual(['svelte-runes']);
+		expect(typo[0].fuzzy).toBe(true);
+		expect(typo[0].matchedTerms).toContain('svelte');
+
+		// 2. Long-word 2-edit typo
+		const longTypo = await searchConversations({ query: 'kubrnetse' });
+		expect(longTypo.map((h) => h.id)).toEqual(['k8s']);
+		expect(longTypo[0].fuzzy).toBe(true);
+
+		// 3. Short 3-char word never fuzzy-matches unrelated words
+		expect(await searchConversations({ query: 'cat' })).toEqual([]);
+
+		// 4. Diacritics fold seamlessly
+		const diacritic = await searchConversations({ query: 'cafe latte' });
+		expect(diacritic.map((h) => h.id)).toEqual(['cafe']);
+
+		// 5. Trailing punctuation stripped cleanly
+		const punct = await searchConversations({ query: 'svelte, runes?' });
+		expect(punct.map((h) => h.id)).toEqual(['svelte-runes']);
+
+		// 6. Safe singular/plural matching
+		const plural = await searchConversations({ query: 'svelte rune' });
+		expect(plural.map((h) => h.id)).toEqual(['svelte-runes']);
+
+		// 7. Compound join (`svelte kit` -> `SvelteKit`) and hyphen split (`dark-mode` -> `dark mode`)
+		const compound = await searchConversations({ query: 'svelte kit' });
+		expect(compound.map((h) => h.id)).toEqual(['sveltekit']);
+		const hyphen = await searchConversations({ query: 'dark-mode' });
+		expect(hyphen.map((h) => h.id)).toEqual(['dark-mode']);
+
+		// 8. Stopword relaxation for natural-language queries
+		const nl = await searchConversations({ query: 'how to enable dark mode' });
+		expect(nl.map((h) => h.id)).toEqual(['dark-mode']);
+		expect(nl[0].fuzzy).toBe(true);
+
+		// 9. Empty / stray quotes / punctuation-only queries return [] cleanly
+		expect(await searchConversations({ query: '""' })).toEqual([]);
+		expect(await searchConversations({ query: '   "   "  ' })).toEqual([]);
+		expect(await searchConversations({ query: '???' })).toEqual([]);
+	});
+
+	it('handles regex special characters and symbol prefixes (c++, $state, foo(bar)) without crashing', async () => {
 		writeConv('special', {
 			title: 'Compiler notes',
-			messages: [{ role: 'user', content: 'Compare c++ templates with $state and foo(bar)' }]
+			messages: [{ role: 'user', content: 'Compare c++ templates with $state(0) and foo(bar)' }]
 		});
 		const hits = await searchConversations({ query: 'c++ $state foo(bar)' });
 		expect(hits).toHaveLength(1);
 		expect(hits[0].id).toBe('special');
+
+		// Partial symbol prefix typing works too
+		const partial = await searchConversations({ query: '$sta' });
+		expect(partial.map((h) => h.id)).toEqual(['special']);
 	});
 
 	it('excludes tool messages and reasoning blocks from search', async () => {
@@ -107,7 +349,22 @@ describe('searchConversations', () => {
 		expect(await searchConversations({ query: 'visible' })).toHaveLength(1);
 	});
 
-	it('filters by starred=true and refreshes mtimeMs cache on file update', async () => {
+	it('centers snippets on the phrase or densest multi-term cluster instead of an isolated early word', () => {
+		const filler = 'This is unrelated introductory background text. '.repeat(8);
+		const body = `We first mention dark briefly here. ${filler} Later we configure dark mode cleanly in the theme file.`;
+		const snippet = makeSnippet(body, ['dark', 'mode'], 120, { phrases: ['dark mode'] });
+		expect(snippet).toContain('dark mode');
+		expect(snippet).not.toContain('mention dark briefly');
+
+		// Even without an exact phrase, cluster window centers where both terms co-occur
+		const bodyCluster = `Start with dark alone. ${filler} Then toggle mode and dark together right here.`;
+		const clusterSnippet = makeSnippet(bodyCluster, ['dark', 'mode'], 120);
+		expect(clusterSnippet).toContain('mode');
+		expect(clusterSnippet).toContain('dark');
+		expect(clusterSnippet).not.toContain('Start with dark alone');
+	});
+
+	it('filters by starred=true, refreshes mtimeMs cache, and reflects write-through mutations immediately', async () => {
 		writeConv('c1', {
 			title: 'Alpha',
 			starred: false,
@@ -122,7 +379,7 @@ describe('searchConversations', () => {
 		const starredHits = await searchConversations({ query: 'keyword', starred: true });
 		expect(starredHits.map((h) => h.id)).toEqual(['c2']);
 
-		// Modify c1 with a bumped mtime and verify cache re-parses it
+		// Modify c1 directly on disk with a bumped mtime and verify cache re-parses it
 		writeConv(
 			'c1',
 			{
@@ -134,5 +391,72 @@ describe('searchConversations', () => {
 		);
 		const updatedHits = await searchConversations({ query: 'updatedword', starred: true });
 		expect(updatedHits.map((h) => h.id)).toEqual(['c1']);
+
+		// Write-through via conversations.ts create/update/delete
+		const created = await createConversation({ title: 'Live write-through' });
+		await updateConversation(created.id, {
+			messages: [{ role: 'user', content: 'ephemeral_canary_token ready' }]
+		});
+		const liveHits = await searchConversations({ query: 'ephemeral_canary_token' });
+		expect(liveHits.map((h) => h.id)).toEqual([created.id]);
+
+		await deleteConversation(created.id);
+		expect(await searchConversations({ query: 'ephemeral_canary_token' })).toEqual([]);
+	});
+
+	it('stays fast across hundreds of multi-message conversations', async () => {
+		for (let i = 0; i < 250; i++) {
+			writeConv(`perf-${i}`, {
+				title: i === 123 ? 'Database Migration Guide' : `General conversation number ${i}`,
+				updatedAt: 1000 + i,
+				messages: [
+					{ role: 'user', content: `Question ${i} about software architecture and performance tuning.` },
+					{
+						role: 'assistant',
+						content:
+							i === 123
+								? 'Use zero-downtime postgres migration scripts with transactional DDL.'
+								: 'Here is a detailed response covering caching, indexing, and system design patterns.'
+					}
+				]
+			});
+		}
+
+		// Warm cache once
+		const warmHits = await searchConversations({ query: 'postgres migration' });
+		expect(warmHits.map((h) => h.id)).toEqual(['perf-123']);
+
+		// Subsequent warm searches should run in well under 25ms
+		const start = performance.now();
+		for (let r = 0; r < 10; r++) {
+			const res = await searchConversations({ query: 'postgres migration' });
+			expect(res).toHaveLength(1);
+		}
+		const avgMs = (performance.now() - start) / 10;
+		expect(avgMs).toBeLessThan(25);
+	});
+});
+
+describe('parseQuery and editDistanceBounded helpers', () => {
+	it('parses mixed quotes, unclosed quotes, trailing spaces, and punctuation', () => {
+		const mixed = parseQuery('“dark mode” svelte,');
+		expect(mixed.phrases).toHaveLength(1);
+		expect(mixed.phrases[0].raw).toBe('dark mode');
+		expect(mixed.phrases[0].closed).toBe(true);
+		expect(mixed.terms.map((t) => t.raw)).toEqual(['svelte']);
+
+		const unclosed = parseQuery('"dark mod');
+		expect(unclosed.phrases[0].closed).toBe(false);
+		expect(unclosed.phrases[0].allowLastPrefix).toBe(true);
+
+		const trailing = parseQuery('dark mode ');
+		expect(trailing.hasTrailingSpace).toBe(true);
+		expect(trailing.terms.every((t) => !t.allowPrefix)).toBe(true);
+	});
+
+	it('treats adjacent transpositions as edit distance 1 and aborts beyond maxDist', () => {
+		expect(editDistanceBounded('svlete', 'svelte', 1)).toBe(1);
+		expect(editDistanceBounded('recpie', 'recipe', 1)).toBe(1);
+		expect(editDistanceBounded('abcdef', 'zzzzzz', 1)).toBeGreaterThan(1);
 	});
 });

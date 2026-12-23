@@ -25,7 +25,7 @@ md.use({
 			const { text, lang } = token;
 			const language = lang && hljs.getLanguage(lang) ? lang : 'plaintext';
 			const highlighted = hljs.highlight(text, { language }).value;
-			return `<pre class="code-block"><button class="copy-btn" type="button" aria-label="Copy code">${COPY_ICON}</button><code class="hljs language-${language}">${highlighted}</code></pre>\n`;
+			return `<pre class="code-block"><button class="copy-btn" type="button" aria-label="Copy code" data-tip="Copy code">${COPY_ICON}</button><code class="hljs language-${language}">${highlighted}</code></pre>\n`;
 		},
 		link(token) {
 			const label = this.parser.parseInline(token.tokens);

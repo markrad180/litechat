@@ -136,5 +136,37 @@ describe('PUT /api/config', () => {
 		expect(
 			(await put({ customTailors: [{ id: 'x', label: 'Ok', prompt: '' }] })).status
 		).toBe(400);
+		expect(
+			(
+				await put({
+					customTailors: [{ id: 'x', label: 'Ok', prompt: 'Go', conflictGroup: 'invalid' as never }]
+				})
+			).status
+		).toBe(400);
+
+		const ok = await put({
+			customTailors: [{ id: 'exec', label: 'Exec', prompt: 'Executive tone', conflictGroup: 'tone' }]
+		});
+		expect(ok.status).toBe(200);
+		const body = await ok.json();
+		expect(body.customTailors).toEqual([
+			{ id: 'exec', label: 'Exec', prompt: 'Executive tone', category: 'custom', conflictGroup: 'tone' }
+		]);
+	});
+
+	it('validates and preserves thinkingVerbThemes (requiring at least one valid theme)', async () => {
+		expect((await put({ thinkingVerbThemes: [] })).status).toBe(400);
+		expect((await put({ thinkingVerbThemes: ['not-a-theme'] })).status).toBe(400);
+		expect((await put({ thinkingVerbThemes: 'culinary' })).status).toBe(400);
+
+		const saved = await put({ thinkingVerbThemes: ['culinary', 'scifi', 'culinary'] });
+		expect(saved.status).toBe(200);
+		expect((await saved.json()).thinkingVerbThemes).toEqual(['culinary', 'scifi']);
+
+		// Partial update preserves thinkingVerbThemes
+		const patched = await put({ theme: 'dark' });
+		expect(patched.status).toBe(200);
+		expect((await patched.json()).thinkingVerbThemes).toEqual(['culinary', 'scifi']);
+		expect(loadConfig(configPath).thinkingVerbThemes).toEqual(['culinary', 'scifi']);
 	});
 });

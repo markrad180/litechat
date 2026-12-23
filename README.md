@@ -1,11 +1,91 @@
+<div align="center">
+
+<img src="docs/assets/logo.svg" height="120" alt="LiteChat logo">
+
 # LiteChat
 
-A locally hosted, GPT-like web chat for local and OpenAI-compatible LLM servers
-([llama.cpp](https://github.com/ggml-org/llama.cpp), [Ninfer](https://github.com/0xNIN/ninfer),
-OpenRouter, LiteLLM, or any OpenAI-compatible endpoint). Everything runs on your
-own machine — nothing is uploaded anywhere except to the server you configure.
-The server streams responses to the browser and runs a small agent loop with
-three built-in tools: `web_search`, `web_fetch`, and `calculator`.
+**Your models. Your machine. A chat UI that stays out of the way.**
+
+<!-- Keep the version badge in sync with package.json on release -->
+
+[![Version](https://img.shields.io/badge/version-0.5.1-007fff)](CHANGELOG.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f)](LICENSE)
+![Svelte 5](https://img.shields.io/badge/Svelte-5-ff3e00?logo=svelte&logoColor=white)
+![Node ≥20.19](https://img.shields.io/badge/Node-%E2%89%A520.19-339933?logo=nodedotjs&logoColor=white)
+![Platform: macOS | Linux](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-555555)
+
+A locally hosted, GPT-style web chat for local and OpenAI-compatible LLM servers — built for speed, privacy, and zero clutter.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.webp">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.webp">
+  <img alt="Dropping a PDF into LiteChat and streaming a structured answer with collapsible thinking" src="docs/assets/hero-light.webp" width="100%">
+</picture>
+
+</div>
+
+---
+
+## Why LiteChat
+
+### Private and local-first
+Everything runs on your own machine — no accounts, no telemetry, and nothing uploaded anywhere except to the LLM server you configure. Conversations live as plain JSON files on disk, and server API keys are encrypted locally at rest with AES-256-GCM.
+
+### Any OpenAI-compatible server
+Connect to [llama.cpp](https://github.com/ggml-org/llama.cpp), [Ninfer](https://github.com/0xNIN/ninfer), [Basalt](https://github.com/jesdga95/basalt), [Strata](https://github.com/Niko1221/Strata), [OpenRouter](https://openrouter.ai), [OrcaRouter](https://www.orcarouter.ai), [LiteLLM](https://github.com/BerriAI/litellm), or any OpenAI-compatible endpoint. Save multiple servers, validate connections before saving, and switch between local and cloud models in a click.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/servers-dark.webp">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/servers-light.webp">
+  <img alt="LiteChat multi-server manager with Home llama.cpp, OpenRouter, and Office LiteLLM" src="docs/assets/servers-light.webp" width="100%">
+</picture>
+
+### Attachments and vision
+Drop, pick, or paste (`⌘V` / `Ctrl+V`) PDFs, Word/Excel/PowerPoint docs, EPUBs, ZIPs, code, and images straight into the composer. Vision-capable models inspect charts, screenshots, and photos inline — no plugins or separate pipelines required.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/vision-dark.webp">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/vision-light.webp">
+  <img alt="Analyzing a pasted chart image inline with a vision model" src="docs/assets/vision-light.webp" width="100%">
+</picture>
+
+### Response Tailoring
+Need an answer shorter, punchier, or turned into bullets without re-prompting from scratch? Open the **Tailor Mixer** under any reply to stack presets (`Condense + Bullet`, `Humanize`, `ELI5`, `Table`, or your own saved tailors), daisy-chain refinements, and flip between versions (`‹ 1/N ›`) while keeping the original intact.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/tailor-dark.webp">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/tailor-light.webp">
+  <img alt="Tailor Mixer popover with Condense + Bullet active and the 2/2 version switcher" src="docs/assets/tailor-light.webp" width="100%">
+</picture>
+
+### One-click launch and updates
+No Docker compose files or background daemons to babysit. Double-click the fox app on macOS — or run a single script on Linux — to launch or update LiteChat without ever touching your chats.
+
+<table>
+  <tr>
+    <td align="center" width="124">
+      <img src="docs/assets/app-icon.png" width="76" alt="LiteChat macOS app icon"><br>
+      <sub><b>LiteChat.app</b></sub>
+    </td>
+    <td>
+      <b>macOS:</b> double-click <code>LiteChat.app</code> to launch (opens in a dedicated Chrome app window) and <code>Update LiteChat.app</code> to pull new versions.<br><br>
+      <b>Linux:</b>
+      <pre><code>./start.sh    # install deps, launch, and open the browser
+./update.sh   # stop server, pull latest, and update deps</code></pre>
+    </td>
+  </tr>
+</table>
+
+### Sync through your own cloud folder
+Take your chat history across computers without creating an account. Point **Settings → Storage** at an iCloud Drive, Google Drive, or OneDrive folder — conversations, nested folders, and preferences sync automatically while encrypted API keys stay strictly on each machine.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/storage-dark.webp">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/storage-light.webp">
+  <img alt="Settings Storage tab configured with an iCloud Drive sync folder" src="docs/assets/storage-light.webp" width="100%">
+</picture>
+
+---
 
 ## Get started (3 steps)
 
@@ -20,7 +100,7 @@ three built-in tools: `web_search`, `web_fetch`, and `calculator`.
 **2. Get the code:**
 
 ```sh
-git clone <repo-url>
+git clone https://github.com/markrad180/litechat.git
 cd litechat
 ```
 
@@ -52,118 +132,15 @@ The script stops any running server, pulls the latest code, and updates
 dependencies. Launch `LiteChat.app` (or `./start.sh`) afterward. Your
 conversations and settings are **never touched**.
 
-## Your data
+---
 
-LiteChat splits your data into a **data folder** (syncable across machines) and
-**machine-local state** (never synced):
+## Learn more
 
-**Data folder** (default `data/` next to the code, ignored by git; configurable
-to any local or cloud-synced folder such as Google Drive, OneDrive, or iCloud
-Drive in **Settings → Storage**):
+- **[Usage & Settings](docs/USAGE.md)** — models, built-in `web_search` / `web_fetch` / `calculator` tools, collapsible *Thinking* view, Tailor Mixer, nested folders, `⌘K` chat search, and all settings tabs
+- **[Data & Security](docs/DATA-AND-SECURITY.md)** — syncable data folder vs. machine-local `~/.litechat/`, AES-256-GCM API key encryption, and localhost security model
+- **[Development & Manual Setup](docs/DEVELOPMENT.md)** — running manually, production builds, Windows (Git Bash), unit & Playwright tests, and regenerating README visuals
+- **[Changelog](CHANGELOG.md)** — release history
 
-- `config.json` — server URLs, theme, accent, thread width, layout sizes, and custom tailors (no API keys)
-- `folders.json` — nested folder hierarchy and collapse state
-- `conversations/` — one JSON file per conversation
-- `conversations/<id>/attachments/` — attached files (raw bytes + extracted text caches)
+## License
 
-**Machine-local folder (`~/.litechat/`):**
-
-- `secrets.enc` & `.key` — server API keys encrypted at rest with AES-256-GCM (`0600`)
-- `storage.json` — pointer to your custom data folder (when configured)
-- `model-cache.json` — re-derivable per-server model lists, context windows, and capabilities
-- `chrome-profile/` — dedicated macOS Chrome app-window profile
-
-You can clear all chats, folders, and attachments from **Settings → Storage → Delete local storage…**
-(keeping server settings intact), or click the folder path to open it directly in
-Finder / Explorer.
-
-## Technical / manual setup
-
-If you'd rather run it by hand:
-
-```sh
-npm install
-npm run dev        # http://localhost:5173
-```
-
-Production build (binds localhost explicitly — the default `node build`
-listens on all network interfaces, which you don't want for this app):
-
-```sh
-npm run build
-HOST=127.0.0.1 node build   # http://localhost:3000
-```
-
-Windows: use Git Bash and the manual steps above.
-
-## Security notes
-
-- Single-user app — there is no login. It relies on the server binding to
-  **localhost only**, so other devices on your network can't reach it.
-- Server API keys are encrypted locally with AES-256-GCM in `~/.litechat/secrets.enc`
-  (owner-only `0600` permissions on POSIX), are never written in plaintext to
-  `config.json`, and are never exposed to the browser. Existing plaintext keys
-  migrate automatically on first load.
-- External links in assistant responses open in a new tab with `rel="noopener noreferrer"`;
-  dangerous URL protocols (`javascript:`, `data:`, `vbscript:`) are blocked.
-- The `web_fetch` tool blocks localhost/private-IP URLs so fetched web content
-  can't be used to probe your local network.
-- Keep your data folder private if you care about your chat history.
-
-## Usage
-
-- **Models & tools:** pick a model with the chip above the composer (each
-  conversation remembers its own model). Toggle **Web** (`web_search`/`web_fetch`;
-  `calculator` is always on) and **Reasoning** (`Off`, `Low`, `Medium`, `High`,
-  `Ultra` / wire `xhigh`). The **Vision** pill lights up when an image is staged
-  on a vision-capable model.
-- **Streaming & soft-follow:** tokens stream live with collapsible *Thinking*
-  blocks. Scrolling up stops auto-follow so you can read freely; click the
-  floating **Latest** chip to glide back down. Press Stop mid-stream to keep
-  the partial reply.
-- **Attachments & clipboard paste:** attach documents (PDF, DOCX, XLSX, PPTX,
-  EPUB, ZIP, code, plain text) and images (PNG, JPG, WebP) via the paperclip
-  button, drag-and-drop anywhere in the window, or paste directly from the
-  clipboard (`⌘V` / `Ctrl+V`).
-- **Response tailoring:** click the pencil-in-square button under any assistant
-  response to rewrite it in place with 11 built-in presets (**Length**: Condense,
-  Expand, TL;DR, ELI5; **Format**: Paragraph, Bullet, Table, Action Items;
-  **Tone**: Humanize, Professional, Casual), a one-off instruction, or your own
-  saved custom tailors. Flip between versions (`‹ 1/N ›`) or delete tailored
-  versions while keeping the Original intact.
-- **Folders, pinning & starring:** organize chats into up to 5 levels of nested
-  folders via drag-and-drop or the `⋯` / right-click menu. Pin important chats to
-  the top of the sidebar, star chats, and filter to starred chats with the `★`
-  toggle.
-- **Chat search:** press `⌘K` / `Ctrl+K` (or click the sidebar search box) to
-  search titles and messages. Clicking a message hit jumps straight to the
-  matched word and keeps it highlighted until you scroll away. Right-click or
-  use `⋯` on search results to organize chats directly from search.
-- **Markdown & tables:** assistant replies render GFM markdown, syntax-highlighted
-  code blocks with copy buttons, and formatted frosted-glass tables.
-- **Theme & About:** toggle light/dark mode from the moon/sun icon at the bottom
-  of the sidebar; long-press the **LiteChat** logo for the About dialog.
-
-### Settings
-
-Click the gear icon at the bottom of the sidebar to open **Settings**:
-
-- **Servers:** open the multi-server manager (`Add`, `Test`, `Refresh`, switch
-  active server, delete) and configure the universal **Context reserve** (% of
-  context window kept free for output, default 11%).
-- **Visual:** pick the **Thread width** (**Narrow** 720px, **Fit** default
-  720px prose / 1040px tables & code, or **Wide** 1120px) and choose an accent
-  color from the 30-color palette.
-- **Tailors:** create, edit, and delete reusable custom response-tailoring
-  presets, and inspect the 11 built-in presets.
-- **Storage:** inspect and open your active data folder, switch to a custom
-  local or cloud-synced directory (`Copy`, `Move`, `Load existing`, `Start fresh`,
-  or `Reset to default`), or clear local chats and folders.
-
-## Tests
-
-```sh
-npm test              # unit tests (Vitest — no LLM required)
-npm run check         # svelte-check & TypeScript
-npx playwright test   # end-to-end tests against a local mock server
-```
+[MIT](LICENSE)

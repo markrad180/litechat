@@ -2,7 +2,16 @@
 	import { api } from '#lib/api.js';
 	import { getAccent, setAccent } from '#lib/accent.svelte.js';
 	import { BUILT_IN_TAILORS } from '#lib/tailors.js';
-	import type { AppConfig, StorageInfo, StorageInspectResult, TailorPreset, ThreadWidth } from '#lib/types.js';
+	import { ALL_THINKING_VERB_THEME_IDS, THINKING_VERB_THEMES } from '#lib/thinking-verbs.js';
+	import type {
+		AppConfig,
+		StorageInfo,
+		StorageInspectResult,
+		TailorConflictGroup,
+		TailorPreset,
+		ThinkingVerbThemeId,
+		ThreadWidth
+	} from '#lib/types.js';
 
 	let {
 		config,
@@ -58,10 +67,17 @@
 	}
 
 	// Tailors tab state
+	const CONFLICT_OPTIONS: { value: TailorConflictGroup | ''; label: string }[] = [
+		{ value: '', label: 'None' },
+		{ value: 'length', label: 'Length' },
+		{ value: 'format', label: 'Format' },
+		{ value: 'tone', label: 'Tone' }
+	];
 	let editingTailorId = $state<string | null>(null);
 	let addingTailor = $state(false);
 	let tailorLabel = $state('');
 	let tailorPrompt = $state('');
+	let tailorConflict = $state<TailorConflictGroup | ''>('');
 	let tailorError = $state('');
 	let savingTailor = $state(false);
 
@@ -70,6 +86,7 @@
 		addingTailor = true;
 		tailorLabel = '';
 		tailorPrompt = '';
+		tailorConflict = '';
 		tailorError = '';
 	}
 
@@ -78,6 +95,7 @@
 		editingTailorId = p.id;
 		tailorLabel = p.label;
 		tailorPrompt = p.prompt;
+		tailorConflict = p.conflictGroup ?? '';
 		tailorError = '';
 	}
 
@@ -86,6 +104,7 @@
 		editingTailorId = null;
 		tailorLabel = '';
 		tailorPrompt = '';
+		tailorConflict = '';
 		tailorError = '';
 	}
 
@@ -104,9 +123,12 @@
 		tailorError = '';
 		try {
 			const cur = config?.customTailors ?? [];
+			const conflictPart = tailorConflict ? { conflictGroup: tailorConflict } : {};
 			const next: TailorPreset[] = editingTailorId
-				? cur.map((t) => (t.id === editingTailorId ? { ...t, label, prompt, category: 'custom' } : t))
-				: [...cur, { id: crypto.randomUUID(), label, prompt, category: 'custom' }];
+				? cur.map((t) =>
+						t.id === editingTailorId ? { id: t.id, label, prompt, category: 'custom', ...conflictPart } : t
+					)
+				: [...cur, { id: crypto.randomUUID(), label, prompt, category: 'custom', ...conflictPart }];
 			const fresh = await api<AppConfig>('/api/config', {
 				method: 'PUT',
 				body: JSON.stringify({ customTailors: next })
@@ -197,6 +219,44 @@
 		// The PUT response is the fresh config — hand it up so the app never runs a stale copy.
 		const cfg = await api<AppConfig>('/api/config', { method: 'PUT', body: JSON.stringify({ accent: hex }) }).catch(() => null);
 		if (cfg) onsaved(cfg);
+	}
+
+	// Thinking status verb themes (default: all 10 enabled; minimum 1 active).
+	// svelte-ignore state_referenced_locally
+	let verbThemes = $state<ThinkingVerbThemeId[]>(
+		config?.thinkingVerbThemes?.length ? [...config.thinkingVerbThemes] : [...ALL_THINKING_VERB_THEME_IDS]
+	);
+	$effect(() => {
+		const saved = config?.thinkingVerbThemes;
+		verbThemes = saved?.length ? [...saved] : [...ALL_THINKING_VERB_THEME_IDS];
+	});
+	const allVerbThemesSelected = $derived(verbThemes.length === ALL_THINKING_VERB_THEME_IDS.length);
+
+	async function saveVerbThemes(next: ThinkingVerbThemeId[]) {
+		if (next.length === 0) return;
+		verbThemes = next;
+		const cfg = await api<AppConfig>('/api/config', {
+			method: 'PUT',
+			body: JSON.stringify({ thinkingVerbThemes: next })
+		}).catch(() => null);
+		if (cfg) onsaved(cfg);
+	}
+
+	function toggleVerbTheme(id: ThinkingVerbThemeId) {
+		const on = verbThemes.includes(id);
+		if (on) {
+			if (verbThemes.length <= 1) return; // keep at least one group enabled
+			void saveVerbThemes(verbThemes.filter((t) => t !== id));
+		} else {
+			// Preserve canonical theme order when re-enabling
+			const nextSet = new Set<ThinkingVerbThemeId>([...verbThemes, id]);
+			const ordered = ALL_THINKING_VERB_THEME_IDS.filter((t) => nextSet.has(t));
+			void saveVerbThemes(ordered);
+		}
+	}
+
+	function selectAllVerbThemes() {
+		void saveVerbThemes([...ALL_THINKING_VERB_THEME_IDS]);
 	}
 
 	// Storage tab state
@@ -382,6 +442,36 @@
 						{/each}
 					</div>
 				</div>
+				<div class="field">
+					<div class="verb-themes-head">
+						<span>Thinking status themes</span>
+						{#if !allVerbThemesSelected}
+							<button class="verb-themes-all" type="button" onclick={selectAllVerbThemes}>
+								Select all ({verbThemes.length}/{ALL_THINKING_VERB_THEME_IDS.length})
+							</button>
+						{:else}
+							<span class="verb-themes-count">All {ALL_THINKING_VERB_THEME_IDS.length} active</span>
+						{/if}
+					</div>
+					<div class="verb-themes-grid" role="group" aria-label="Thinking status themes">
+						{#each THINKING_VERB_THEMES as theme (theme.id)}
+							{@const active = verbThemes.includes(theme.id)}
+							{@const locked = active && verbThemes.length <= 1}
+							<button
+								class="verb-theme-chip"
+								class:active
+								class:locked
+								type="button"
+								aria-pressed={active}
+								title={locked ? 'At least one theme must stay active' : `${theme.label} (${theme.verbs.slice(0, 3).join(', ')}…)`}
+								onclick={() => toggleVerbTheme(theme.id)}
+							>
+								<span>{theme.label}</span>
+							</button>
+						{/each}
+					</div>
+					<p class="settings-hint">Shown next to Assistant while Thinking is collapsed. At least one theme stays active.</p>
+				</div>
 			</div>
 		{:else if tab === 'tailors'}
 			<div class="modal-panel">
@@ -414,6 +504,25 @@
 								disabled={savingTailor}
 							></textarea>
 						</label>
+						<div class="field">
+							<span>Replaces category (optional)</span>
+							<div class="tailor-conflict-picker" role="radiogroup" aria-label="Replaces category">
+								{#each CONFLICT_OPTIONS as opt (opt.value)}
+									<button
+										class="tailor-pill"
+										class:selected={tailorConflict === opt.value}
+										type="button"
+										role="radio"
+										aria-checked={tailorConflict === opt.value}
+										disabled={savingTailor}
+										onclick={() => (tailorConflict = opt.value)}
+									>
+										{opt.label}
+									</button>
+								{/each}
+							</div>
+							<span class="settings-hint">Leave as None to stack freely with built-in tailors.</span>
+						</div>
 						{#if tailorError}
 							<div class="onboard-error">{tailorError}</div>
 						{/if}
@@ -433,7 +542,12 @@
 						{#each config?.customTailors ?? [] as t (t.id)}
 							<div class="tailor-item">
 								<div class="tailor-item-info">
-									<span class="tailor-item-label">{t.label}</span>
+									<div class="tailor-item-head">
+										<span class="tailor-item-label">{t.label}</span>
+										{#if t.conflictGroup}
+											<span class="tailor-item-conflict">Replaces {t.conflictGroup}</span>
+										{/if}
+									</div>
 									<span class="tailor-item-prompt">{t.prompt}</span>
 								</div>
 								<div class="tailor-item-actions">

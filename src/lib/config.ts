@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
+import { isTailorConflictGroup } from './tailors.js';
+import { normalizeThinkingVerbThemes } from './thinking-verbs.js';
 import type {
 	AppConfig,
 	ModelCacheEntry,
@@ -44,8 +46,9 @@ function normalizeCustomTailors(raw: unknown): TailorPreset[] | undefined {
 		const label = typeof rec.label === 'string' ? rec.label.trim() : '';
 		const prompt = typeof rec.prompt === 'string' ? rec.prompt.trim() : '';
 		if (!id || !label || !prompt || label.length > 32 || prompt.length > 2000 || seen.has(id)) continue;
+		const conflictGroup = isTailorConflictGroup(rec.conflictGroup) ? rec.conflictGroup : undefined;
 		seen.add(id);
-		out.push({ id, label, prompt, category: 'custom' });
+		out.push({ id, label, prompt, category: 'custom', ...(conflictGroup ? { conflictGroup } : {}) });
 		if (out.length >= 50) break;
 	}
 	return out;
@@ -229,6 +232,7 @@ export function loadConfig(configPath?: string, legacyPath = LEGACY_PATH): AppCo
 			});
 			const cache = loadModelCacheFile(cachePath);
 			const customTailors = normalizeCustomTailors(rec.customTailors);
+			const thinkingVerbThemes = normalizeThinkingVerbThemes(rec.thinkingVerbThemes);
 			const cfg: AppConfig = {
 				// `models` is required on ServerConfig (seedModel indexes it); a wiped/
 				// empty cache must still yield an array, never undefined.
@@ -245,7 +249,8 @@ export function loadConfig(configPath?: string, legacyPath = LEGACY_PATH): AppCo
 				...(typeof rec.sidebarWidth === 'number' ? { sidebarWidth: rec.sidebarWidth } : {}),
 				...(typeof rec.composerHeight === 'number' ? { composerHeight: rec.composerHeight } : {}),
 				...(reserve !== undefined ? { contextReserve: reserve } : {}),
-				...(customTailors !== undefined ? { customTailors } : {})
+				...(customTailors !== undefined ? { customTailors } : {}),
+				...(thinkingVerbThemes !== undefined ? { thinkingVerbThemes } : {})
 			};
 			// Persist the split once — legacy inline fields/plaintext keys stripped and/or cache missing/stale.
 			if (strippedAny || migratedSecrets || cache.dirty) saveConfig(cfg, configPath);

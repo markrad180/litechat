@@ -1,7 +1,16 @@
 import { json } from '@sveltejs/kit';
 import { activeServer, loadConfig, saveConfig } from '#lib/config.js';
-import { applyActiveVersion, BUILT_IN_TAILORS, buildTailorMessages } from '#lib/tailors.js';
-import type { Message, MessageVersion, ReasoningLevel } from '#lib/types.js';
+import {
+	applyActiveVersion,
+	buildTailorMessages,
+	findTailorPreset,
+	getVersionTailors,
+	resolveTailorRecipe,
+	tailorIdentityKey,
+	type IncomingTailor,
+	type TailorInstructionItem
+} from '#lib/tailors.js';
+import type { AppliedTailor, Message, MessageVersion, ReasoningLevel } from '#lib/types.js';
 import { clampReasoning, streamUpstream } from '../../../../server/agent.js';
 import { getConversation, updateConversation } from '../../../../server/conversations.js';
 import { getDataDir, isStorageAvailable } from '../../../../server/storage.js';
@@ -11,7 +20,10 @@ interface TailorRequest {
 	messageIndex: number;
 	model: string;
 	presetId?: string;
+	presetIds?: string[];
 	customInstruction?: string;
+	keepTailors?: AppliedTailor[];
+	reset?: boolean;
 	reasoning?: ReasoningLevel;
 }
 
@@ -60,29 +72,114 @@ export async function POST({ request }: { request: Request }) {
 		return json({ error: 'Maximum of 25 tailored versions per message' }, { status: 400 });
 	}
 
-	let label: string;
-	let instruction: string;
-	let presetId: string | undefined;
-	let customInstruction: string | undefined;
+	const customTailors = cfg.customTailors ?? [];
+	const hasVersions = Array.isArray(targetMsg.versions) && targetMsg.versions.length > 0;
+	const activeVerIdx = hasVersions
+		? Math.min(Math.max(targetMsg.activeVersion ?? 0, 0), targetMsg.versions!.length - 1)
+		: 0;
+	const originalContent = hasVersions ? targetMsg.versions![0].content : targetMsg.content;
+	const activeVer = hasVersions ? targetMsg.versions![activeVerIdx] : null;
+	const isViewingTailoredVersion = activeVerIdx > 0 && activeVer !== null;
+	const originalInherited = isViewingTailoredVersion ? getVersionTailors(activeVer, customTailors) : [];
 
-	if (body.presetId) {
-		const preset =
-			BUILT_IN_TAILORS.find((p) => p.id === body.presetId) ??
-			(cfg.customTailors ?? []).find((p) => p.id === body.presetId);
-		if (!preset) {
-			return json({ error: `Unknown tailor preset "${body.presetId}"` }, { status: 400 });
+	const reset = Boolean(body.reset);
+	let inherited: AppliedTailor[];
+	if (reset) {
+		inherited = [];
+	} else if (Array.isArray(body.keepTailors)) {
+		// Whitelist against the active version's actual inherited tailors so clients
+		// can toggle off individual inherited items without injecting arbitrary prompts.
+		const origByKey = new Map(originalInherited.map((t) => [tailorIdentityKey(t), t]));
+		const seenKept = new Set<string>();
+		inherited = [];
+		for (const reqKept of body.keepTailors) {
+			if (!reqKept || typeof reqKept !== 'object') continue;
+			const key = tailorIdentityKey(reqKept);
+			const match = origByKey.get(key);
+			if (match && !seenKept.has(key)) {
+				seenKept.add(key);
+				inherited.push(match);
+			}
 		}
-		label = preset.label;
-		instruction = preset.prompt;
-		presetId = preset.id;
 	} else {
-		const trimmed = typeof body.customInstruction === 'string' ? body.customInstruction.trim() : '';
-		if (!trimmed || trimmed.length > 2000) {
+		inherited = originalInherited;
+	}
+
+	const rawPresetIds: string[] = [];
+	if (body.presetIds !== undefined) {
+		if (!Array.isArray(body.presetIds)) {
+			return json({ error: 'presetIds must be an array of strings' }, { status: 400 });
+		}
+		if (body.presetIds.length > 20) {
+			return json({ error: 'At most 20 presets may be selected at once' }, { status: 400 });
+		}
+		for (const item of body.presetIds) {
+			if (typeof item !== 'string' || !item.trim()) {
+				return json({ error: 'Each presetId must be a non-empty string' }, { status: 400 });
+			}
+			rawPresetIds.push(item.trim());
+		}
+	} else if (typeof body.presetId === 'string' && body.presetId.trim()) {
+		rawPresetIds.push(body.presetId.trim());
+	}
+
+	const incoming: IncomingTailor[] = [];
+	for (const id of rawPresetIds) {
+		const preset = findTailorPreset(id, customTailors);
+		if (!preset) {
+			return json({ error: `Unknown tailor preset "${id}"` }, { status: 400 });
+		}
+		incoming.push({
+			presetId: preset.id,
+			label: preset.label,
+			prompt: preset.prompt,
+			...(preset.conflictGroup ? { conflictGroup: preset.conflictGroup } : {})
+		});
+	}
+
+	if (body.customInstruction !== undefined) {
+		if (typeof body.customInstruction !== 'string') {
+			return json({ error: 'customInstruction must be a string' }, { status: 400 });
+		}
+		const trimmed = body.customInstruction.trim();
+		if (trimmed.length > 2000) {
 			return json({ error: 'customInstruction must be 1–2000 characters' }, { status: 400 });
 		}
-		label = 'Custom';
-		instruction = trimmed;
-		customInstruction = trimmed;
+		if (trimmed.length > 0) {
+			incoming.push({
+				label: 'Custom',
+				customInstruction: trimmed,
+				prompt: trimmed
+			});
+		} else if (rawPresetIds.length === 0 && !Array.isArray(body.keepTailors)) {
+			return json({ error: 'customInstruction must be 1–2000 characters' }, { status: 400 });
+		}
+	}
+
+	const recipe = resolveTailorRecipe({
+		inherited,
+		originalInherited,
+		incoming,
+		isViewingTailoredVersion,
+		reset
+	});
+
+	if (recipe.all.length === 0) {
+		return json({ error: 'Select at least one tailor preset or enter a custom instruction' }, { status: 400 });
+	}
+
+	const toInstructionItem = (t: AppliedTailor): TailorInstructionItem | null => {
+		const livePrompt = t.presetId ? findTailorPreset(t.presetId, customTailors)?.prompt : undefined;
+		const instruction = (t.customInstruction ?? livePrompt ?? t.prompt ?? '').trim();
+		if (!instruction) return null;
+		return { label: t.label, instruction };
+	};
+
+	const keptItems = recipe.kept.map(toInstructionItem).filter((x): x is TailorInstructionItem => x !== null);
+	const primaryItems = recipe.primary.map(toInstructionItem).filter((x): x is TailorInstructionItem => x !== null);
+
+	if (keptItems.length === 0 && primaryItems.length === 0) {
+		return json({ error: 'No valid tailor instructions could be resolved' }, { status: 400 });
 	}
 
 	let precedingUserPrompt: string | undefined;
@@ -103,10 +200,18 @@ export async function POST({ request }: { request: Request }) {
 				: undefined;
 
 	const messages = buildTailorMessages({
-		sourceContent: targetMsg.content,
-		instruction,
+		sourceContent: originalContent,
+		kept: keptItems,
+		primary: primaryItems,
+		currentDraft: recipe.useCurrentDraft ? targetMsg.content : undefined,
+		supersededLabels: [...recipe.replaced, ...recipe.removed].map((t) => t.label),
 		precedingUserPrompt
 	});
+
+	const singlePresetId = recipe.all.length === 1 ? recipe.all[0].presetId : undefined;
+	const customTexts = recipe.all.map((t) => t.customInstruction?.trim()).filter((x): x is string => Boolean(x));
+	const summaryCustom = customTexts.length > 0 ? customTexts.join(' → ') : undefined;
+	const parentVersion = reset ? 0 : activeVerIdx;
 
 	const encoder = new TextEncoder();
 	const ac = new AbortController();
@@ -159,9 +264,11 @@ export async function POST({ request }: { request: Request }) {
 
 						const newVersion: MessageVersion = {
 							content: res.content,
-							label,
-							...(presetId ? { presetId } : {}),
-							...(customInstruction ? { customInstruction } : {}),
+							label: recipe.label,
+							...(singlePresetId ? { presetId: singlePresetId } : {}),
+							...(summaryCustom ? { customInstruction: summaryCustom } : {}),
+							tailors: recipe.all,
+							parentVersion,
 							model: body.model,
 							...(res.reasoning && level && level !== 'off'
 								? { reasoning: res.reasoning, reasoningLevel: level }
