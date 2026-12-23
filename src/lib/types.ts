@@ -151,12 +151,16 @@ export interface SearchHit {
 	pinned?: boolean;
 	starred?: boolean;
 	matchType: 'title' | 'message';
-	messageIndex?: number; // exact index in Conversation.messages
+	messageIndex?: number; // exact index in Conversation.messages (best match)
+	matchingMessageIndices?: number[]; // all matching message indices in chronological order
+	matchCount?: number; // total number of matching messages in this conversation
 	snippet?: string; // ~120-char excerpt centered around best phrase/cluster match
+	matchedAttachment?: string; // attachment filename when matched via attachment
 	matchedTerms: string[]; // lowercased unique matched terms for safe client highlighting
 	matchedPhrases?: string[]; // matched contiguous phrases for prioritized highlighting & jump scroll
 	prefixTerms?: string[]; // terms matched as prefixes (word-start boundary only; others require whole word)
 	fuzzy?: boolean; // true when hit came from typo-tolerant / relaxed fallback
+	broad?: boolean; // true when hit relied on compound-suffix expansion
 }
 
 // One LLM server. Capability records are per-server: the same model id on two

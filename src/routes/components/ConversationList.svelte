@@ -8,6 +8,13 @@
 		folderNameCompare,
 		MAX_FOLDER_DEPTH
 	} from '#lib/folder-tree.js';
+	import {
+		clearSearchFilters,
+		extractSearchFilters,
+		setSearchFilter,
+		type FromFilter,
+		type HasFilter
+	} from '#lib/search-filters.js';
 	import { splitHighlight } from '#lib/search-highlight.js';
 	import { fullDate, timeAgo } from '#lib/time.js';
 	import ContextMenu, { type MenuItem } from './ContextMenu.svelte';
@@ -45,7 +52,8 @@
 			targetMessageIndex?: number,
 			terms?: string[],
 			phrases?: string[],
-			prefixTerms?: string[]
+			prefixTerms?: string[],
+			matchingMessageIndices?: number[]
 		) => void;
 		onnew: (folderId?: string | null) => void;
 		ondelete: (id: string) => void;
@@ -64,6 +72,9 @@
 	const shortcutLabel = isMac ? '⌘K' : 'Ctrl K';
 
 	let searchInputEl: HTMLInputElement | null = $state(null);
+	let searchListEl: HTMLUListElement | null = $state(null);
+	let filterBtnEl: HTMLButtonElement | null = $state(null);
+	let filterPopoverEl: HTMLDivElement | null = $state(null);
 	let searchHits = $state<SearchHit[]>([]);
 	let searching = $state(false);
 	let selectedHitIndex = $state(0);
@@ -71,7 +82,61 @@
 	let searchTimer: ReturnType<typeof setTimeout> | null = null;
 
 	const searchActive = $derived(searchQuery.trim().length > 0);
+	const extractedFilters = $derived(extractSearchFilters(searchQuery));
+	const activeFilters = $derived(extractedFilters.filters);
+	const activeFilterCount = $derived(extractedFilters.filterCount);
+	const selectedFolderOption = $derived.by(() => {
+		const raw = activeFilters.folder?.trim();
+		if (!raw) return '';
+		const low = raw.toLowerCase();
+		if (low === 'unfiled' || low === 'none') return 'unfiled';
+		for (const f of folders) {
+			const crumb = folderBreadcrumb(f.id, folderById) ?? f.name;
+			if (crumb.toLowerCase() === low || f.name.toLowerCase() === low || f.id === raw) {
+				return crumb;
+			}
+		}
+		return raw;
+	});
 	const isFuzzyOnly = $derived(searchHits.length > 0 && searchHits.every((h) => Boolean(h.fuzzy)));
+	const isBroadOnly = $derived(
+		searchHits.length > 0 && !isFuzzyOnly && searchHits.every((h) => Boolean(h.broad))
+	);
+	const firstBroadIdx = $derived(
+		isFuzzyOnly || isBroadOnly ? -1 : searchHits.findIndex((h) => Boolean(h.broad))
+	);
+
+	// Fallback positioning for browsers without CSS Anchor Positioning (`position-area`)
+	$effect(() => {
+		const pop = filterPopoverEl;
+		const trigger = filterBtnEl;
+		if (!pop || !trigger) return;
+		const onToggle = (e: Event) => {
+			const te = e as ToggleEvent;
+			if (te.newState !== 'open') return;
+			if (typeof CSS !== 'undefined' && CSS.supports('position-area', 'block-end')) return;
+			const tr = trigger.getBoundingClientRect();
+			const pr = pop.getBoundingClientRect();
+			const pad = 8;
+			const below = tr.bottom + 6 + pr.height <= window.innerHeight - pad;
+			const top = below ? tr.bottom + 6 : Math.max(pad, tr.top - pr.height - 6);
+			const left = Math.max(pad, Math.min(tr.left, window.innerWidth - pr.width - pad));
+			pop.style.top = `${top}px`;
+			pop.style.left = `${left}px`;
+		};
+		pop.addEventListener('toggle', onToggle);
+		return () => pop.removeEventListener('toggle', onToggle);
+	});
+
+	function updateFilter(key: 'folder' | 'has' | 'from' | 'inTitle', value: string | boolean | undefined) {
+		searchQuery = setSearchFilter(searchQuery, key, value);
+		searchInputEl?.focus();
+	}
+
+	function resetAllFilters() {
+		searchQuery = clearSearchFilters(searchQuery);
+		searchInputEl?.focus();
+	}
 
 	async function runSearch(q: string, starred: boolean) {
 		searchAborter?.abort();
@@ -147,13 +212,27 @@
 	});
 
 	function openHit(hit: SearchHit) {
+		const targetIdx =
+			hit.matchType === 'message'
+				? hit.messageIndex
+				: hit.matchingMessageIndices && hit.matchingMessageIndices.length > 0
+					? hit.matchingMessageIndices[0]
+					: undefined;
 		onselect(
 			hit.id,
-			hit.matchType === 'message' ? hit.messageIndex : undefined,
+			targetIdx,
 			hit.matchedTerms,
 			hit.matchedPhrases,
-			hit.prefixTerms
+			hit.prefixTerms,
+			hit.matchingMessageIndices
 		);
+	}
+
+	function scrollSelectedHitIntoView(idx: number) {
+		void tick().then(() => {
+			const el = searchListEl?.querySelector(`[data-hit-idx="${idx}"]`) as HTMLElement | null;
+			el?.scrollIntoView({ block: 'nearest' });
+		});
 	}
 
 	function onSearchKeydown(e: KeyboardEvent) {
@@ -167,11 +246,13 @@
 		if (e.key === 'ArrowDown' && searchHits.length > 0) {
 			e.preventDefault();
 			selectedHitIndex = (selectedHitIndex + 1) % searchHits.length;
+			scrollSelectedHitIntoView(selectedHitIndex);
 			return;
 		}
 		if (e.key === 'ArrowUp' && searchHits.length > 0) {
 			e.preventDefault();
 			selectedHitIndex = (selectedHitIndex - 1 + searchHits.length) % searchHits.length;
+			scrollSelectedHitIntoView(selectedHitIndex);
 			return;
 		}
 		if (e.key === 'Enter') {
@@ -710,6 +791,20 @@
 			{/if}
 		</div>
 		<button
+			class="icon-btn filter-btn"
+			class:active={activeFilterCount > 0}
+			type="button"
+			bind:this={filterBtnEl}
+			popovertarget="search-filter-popover"
+			aria-label="Search filters"
+			title="Search filters"
+		>
+			<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" /></svg>
+			{#if activeFilterCount > 0}
+				<span class="filter-badge" aria-hidden="true">{activeFilterCount}</span>
+			{/if}
+		</button>
+		<button
 			class="icon-btn star-filter-btn"
 			class:active={starredOnly}
 			aria-pressed={starredOnly}
@@ -720,6 +815,101 @@
 			★
 		</button>
 	</div>
+	<div id="search-filter-popover" popover="auto" class="search-filter-popover" bind:this={filterPopoverEl}>
+		<div class="sf-header">
+			<span class="sf-title">Search filters</span>
+			{#if activeFilterCount > 0}
+				<button class="sf-clear" type="button" onclick={resetAllFilters}>Clear</button>
+			{/if}
+		</div>
+
+		<div class="sf-field">
+			<label class="sf-label" for="sf-folder-select">Folder</label>
+			<select
+				id="sf-folder-select"
+				class="sf-select"
+				value={selectedFolderOption}
+				onchange={(e) => {
+					const v = e.currentTarget.value;
+					updateFilter('folder', v || undefined);
+				}}
+			>
+				<option value="">All folders</option>
+				<option value="unfiled">Unfiled</option>
+				{#each flatFolderChoices() as choice (choice.folder.id)}
+					{@const crumb = folderBreadcrumb(choice.folder.id, folderById) ?? choice.folder.name}
+					<option value={crumb}>{'\u00A0'.repeat(choice.depth * 2)}{choice.folder.name}</option>
+				{/each}
+			</select>
+		</div>
+
+		<div class="sf-field">
+			<span class="sf-label">Attachments</span>
+			<div class="sf-pills" role="group" aria-label="Attachment filter">
+				{#each [
+					{ value: undefined as HasFilter | undefined, label: 'Any' },
+					{ value: 'file' as HasFilter, label: 'Files' },
+					{ value: 'image' as HasFilter, label: 'Images' },
+					{ value: 'attachment' as HasFilter, label: 'Either' }
+				] as opt (opt.label)}
+					<button
+						type="button"
+						class="sf-pill"
+						aria-pressed={activeFilters.has === opt.value}
+						onclick={() => updateFilter('has', activeFilters.has === opt.value ? undefined : opt.value)}
+					>
+						{opt.label}
+					</button>
+				{/each}
+			</div>
+		</div>
+
+		<div class="sf-field">
+			<span class="sf-label">Sender</span>
+			<div class="sf-pills" role="group" aria-label="Sender filter">
+				{#each [
+					{ value: undefined as FromFilter | undefined, label: 'All' },
+					{ value: 'user' as FromFilter, label: 'You' },
+					{ value: 'assistant' as FromFilter, label: 'Assistant' }
+				] as opt (opt.label)}
+					<button
+						type="button"
+						class="sf-pill"
+						aria-pressed={activeFilters.from === opt.value}
+						onclick={() => updateFilter('from', activeFilters.from === opt.value ? undefined : opt.value)}
+					>
+						{opt.label}
+					</button>
+				{/each}
+			</div>
+		</div>
+
+		<div class="sf-field">
+			<span class="sf-label">Scope</span>
+			<div class="sf-pills" role="group" aria-label="Scope filter">
+				<button
+					type="button"
+					class="sf-pill"
+					aria-pressed={!activeFilters.inTitle}
+					onclick={() => updateFilter('inTitle', undefined)}
+				>
+					Everywhere
+				</button>
+				<button
+					type="button"
+					class="sf-pill"
+					aria-pressed={Boolean(activeFilters.inTitle)}
+					onclick={() => updateFilter('inTitle', activeFilters.inTitle ? undefined : true)}
+				>
+					Titles only
+				</button>
+			</div>
+		</div>
+
+		<div class="sf-hint">
+			Tip: <code>"exact phrase"</code> · <code>folder:</code> · <code>has:file</code> · <code>from:user</code>
+		</div>
+	</div>
 </div>
 
 <div class="conv-list">
@@ -727,13 +917,30 @@
 		{#if searching && searchHits.length === 0}
 			<div class="sidebar-empty">Searching…</div>
 		{:else if searchHits.length === 0}
-			<div class="sidebar-empty">No matching chats</div>
+			<div class="sidebar-empty">
+				<div>No matching chats</div>
+				<div class="sidebar-empty-hint">
+					{#if activeFilterCount > 0}
+						Try clearing filters or using fewer words
+					{:else}
+						Try fewer words or use "quotes" for exact phrases
+					{/if}
+				</div>
+			</div>
 		{:else}
-			{#if isFuzzyOnly}
-				<div class="section-hdr search-fuzzy-note">Closest matches</div>
-			{/if}
-			<ul class="conv-group search-results" class:is-searching={searching}>
+			<div class="search-meta-bar">
+				<span class="search-count">{searchHits.length} {searchHits.length === 1 ? 'result' : 'results'}</span>
+				{#if isFuzzyOnly}
+					<span class="section-hdr search-fuzzy-note">Closest matches</span>
+				{:else if isBroadOnly}
+					<span class="section-hdr search-related-note">Related matches</span>
+				{/if}
+			</div>
+			<ul class="conv-group search-results" class:is-searching={searching} bind:this={searchListEl}>
 				{#each searchHits as hit, idx (`hit-${hit.id}-${hit.messageIndex ?? 't'}`)}
+					{#if idx === firstBroadIdx}
+						<li class="search-section-divider" role="presentation">Related matches</li>
+					{/if}
 					{@const hitMeta = conversations.find((x) => x.id === hit.id) ?? {
 						id: hit.id,
 						title: hit.title,
@@ -743,6 +950,7 @@
 						starred: hit.starred
 					}}
 					<li
+						data-hit-idx={idx}
 						class:active={hit.id === activeId}
 						class:search-selected={idx === selectedHitIndex}
 						oncontextmenu={(e) => {
@@ -787,8 +995,37 @@
 										{/each}
 									</span>
 								</span>
-								{#if hit.folderPath}
-									<span class="conv-crumb">{hit.folderPath}</span>
+								{#if hit.folderPath || (hit.matchCount && hit.matchCount > 1)}
+									<span class="search-hit-sub">
+										{#if hit.folderPath}
+											<span class="conv-crumb">
+												{#each splitHighlight(hit.folderPath, hit.matchedTerms, {
+													wordBoundary: true,
+													phrases: hit.matchedPhrases,
+													prefixTerms: hit.prefixTerms
+												}) as seg, sIdx (sIdx)}
+													{#if seg.hit}<mark class="search-mark">{seg.text}</mark>{:else}{seg.text}{/if}
+												{/each}
+											</span>
+										{/if}
+										{#if hit.matchCount && hit.matchCount > 1}
+											<span class="search-match-count">{hit.matchCount} matches</span>
+										{/if}
+									</span>
+								{/if}
+								{#if hit.matchedAttachment}
+									<span class="search-att-hit">
+										<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" /></svg>
+										<span class="t">
+											{#each splitHighlight(hit.matchedAttachment, hit.matchedTerms, {
+												wordBoundary: true,
+												phrases: hit.matchedPhrases,
+												prefixTerms: hit.prefixTerms
+											}) as seg, sIdx (sIdx)}
+												{#if seg.hit}<mark class="search-mark">{seg.text}</mark>{:else}{seg.text}{/if}
+											{/each}
+										</span>
+									</span>
 								{/if}
 								{#if hit.snippet}
 									<span class="search-snippet">

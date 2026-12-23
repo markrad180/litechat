@@ -33,12 +33,17 @@
   the top of the sidebar, star chats, and filter to starred chats with the `★`
   toggle.
 - **Chat search:** press `⌘K` / `Ctrl+K` (or click the sidebar search box) to
-  search titles and messages with ranked snippets, quoted phrases (`"..."`),
-  prefix type-ahead, code/symbol matching, and typo-tolerant fallback (*Closest
-  matches*). Press `Enter` or click a message hit to jump straight to the
-  matched phrase or densest word cluster and keep matches highlighted until you
-  scroll away. Right-click or use `⋯` on search results to organize chats
-  directly from search.
+  search titles, messages, attachment filenames, and folder names with ranked
+  snippets, quoted phrases (`"..."`), prefix type-ahead, code/symbol &
+  camelCase matching, light verb/adjective inflections, compound-suffix recall
+  (*Related matches*), and typo-tolerant fallback (*Closest matches*). Use the
+  **Search filters** popover or type inline operators (`folder:`, `has:file` /
+  `has:image` / `has:attachment`, `from:user` / `from:assistant`, `in:title`,
+  `is:starred`) to narrow results — including filter-only queries. Press `Enter`
+  or click a hit to jump to the matched phrase or densest word cluster and step
+  through every matching message in the chat with the floating match navigator
+  (`1 / N`, `F3` / `Shift+F3` or `⌘G` / `Ctrl+G`, `Esc` to dismiss). Right-click
+  or use `⋯` on search results to organize chats directly from search.
 - **Markdown & tables:** assistant replies render GFM markdown, syntax-highlighted
   code blocks with copy buttons, and formatted frosted-glass tables.
 - **Theme & About:** toggle light/dark mode from the moon/sun icon at the bottom

@@ -44,7 +44,16 @@ test('chat search: multi-word precision, quoted phrases, typo rescue, Enter-to-o
 		const idRunes = await seed('Frontend Craft', [
 			{ role: 'user', content: 'Svelte runes make reactivity explicit and simple.' }
 		]);
-		return [idExact, idReordered, idNoise, idRunes];
+		const idBurger = await seed('Dinner Ideas', [
+			{ role: 'user', content: 'Let us make a smash burger tonight.' },
+			{ role: 'assistant', content: 'Great idea, start with 80/20 ground beef.' },
+			{ role: 'user', content: 'Should I toast the burger buns?' },
+			{ role: 'assistant', content: 'Yes, buttered brioche makes the best cheeseburger.' }
+		]);
+		const idCheeseburger = await seed('Cheeseburger Notes', [
+			{ role: 'user', content: 'Try smoked gouda on your cheeseburger.' }
+		]);
+		return [idExact, idReordered, idNoise, idRunes, idBurger, idCheeseburger];
 	});
 
 	try {
@@ -72,6 +81,7 @@ test('chat search: multi-word precision, quoted phrases, typo rescue, Enter-to-o
 		const primaryMark = page.locator('.msg[data-msg-index="1"] .search-jump-primary');
 		await expect(primaryMark).toBeVisible({ timeout: 5_000 });
 		await expect(primaryMark).toHaveText('dark mode');
+		await expect(page.locator('.search-match-bar .smb-count')).toHaveText('1 / 1');
 
 		// 4. Typo rescue shows the subtle "Closest matches" header and highlights the matched word
 		await searchInput.fill('svlete runes');
@@ -80,7 +90,44 @@ test('chat search: multi-word precision, quoted phrases, typo rescue, Enter-to-o
 		await expect(hits.nth(0)).toContainText('Frontend Craft');
 		await expect(hits.nth(0).locator('.search-mark').first()).toContainText(/Svelte/i);
 
+		// 5. Compound suffix matching (`burger` -> `cheeseburger`), Related matches divider, and multi-match stepping
+		await searchInput.fill('burger');
+		await expect(hits).toHaveCount(2, { timeout: 10_000 });
+		await expect(hits.nth(0)).toContainText('Dinner Ideas');
+		await expect(hits.nth(0)).toContainText('3 matches');
+		await expect(page.locator('.search-section-divider')).toHaveText('Related matches');
+		await expect(hits.nth(1)).toContainText('Cheeseburger Notes');
+
+		// Clicking multi-match chat opens floating match navigator and steps cleanly through all 3 matching messages
+		await hits.nth(0).click();
+		const matchBar = page.locator('.search-match-bar');
+		await expect(matchBar).toBeVisible({ timeout: 5_000 });
+		await expect(matchBar.locator('.smb-count')).toHaveText(/^[1-3] \/ 3$/);
+		const initialLabel = await matchBar.locator('.smb-count').innerText();
+		await matchBar.getByRole('button', { name: 'Next match' }).click();
+		await expect(matchBar.locator('.smb-count')).not.toHaveText(initialLabel);
+		await matchBar.getByRole('button', { name: 'Close match navigator' }).click();
+		await expect(matchBar).toHaveCount(0);
+
+		// 6. Filter popover syncs with typed operators (`from:assistant`)
+		await page.getByRole('button', { name: 'Search filters' }).click();
+		await page.locator('.search-filter-popover').getByRole('button', { name: 'Assistant' }).click();
+		await expect(searchInput).toHaveValue('from:assistant burger');
+		await expect(hits).toHaveCount(1, { timeout: 10_000 });
+		await expect(hits.nth(0)).toContainText('Dinner Ideas');
+
 		await page.locator('.search-clear').click();
+
+		// 7. Regression: clearing search and switching chats never leaves stale highlighted user prompt text
+		await searchInput.fill('cheeseburger');
+		await expect(hits).toHaveCount(2, { timeout: 10_000 });
+		await hits.nth(0).click();
+		await expect(page.locator('.msg[data-msg-index="0"] .search-jump-mark').first()).toContainText(/cheeseburger/i);
+		await page.locator('.search-clear').click();
+		await page.locator('.conv-list .title', { hasText: 'Frontend Craft' }).click();
+		await expect(page.locator('.msg[data-msg-index="0"] .content')).toContainText('Svelte runes');
+		await expect(page.locator('.msg[data-msg-index="0"] .content')).not.toContainText(/cheeseburger/i);
+
 		expect(errors).toEqual([]);
 	} finally {
 		await page.evaluate(async (ids) => {

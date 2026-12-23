@@ -435,6 +435,159 @@ describe('searchConversations', () => {
 		const avgMs = (performance.now() - start) / 10;
 		expect(avgMs).toBeLessThan(25);
 	});
+
+	it('matches compound suffixes (burger -> cheeseburger) ranked below exact hits while keeping short words clean', async () => {
+		writeConv('exact-burger', {
+			title: 'Grill ideas',
+			updatedAt: 100,
+			messages: [{ role: 'user', content: 'How to season a classic burger patty' }]
+		});
+		writeConv('cheeseburger', {
+			title: 'Cheeseburger recipe',
+			updatedAt: 500,
+			messages: [{ role: 'user', content: 'Best melted cheddar cheeseburgers ever' }]
+		});
+		writeConv('noise-short', {
+			title: 'Short words',
+			updatedAt: 900,
+			messages: [{ role: 'user', content: 'Check the flight status and import sport gear' }]
+		});
+		writeConv('compound-light', {
+			title: 'Camping',
+			updatedAt: 200,
+			messages: [{ role: 'user', content: 'Pack a bright flashlight for the trail' }]
+		});
+
+		const burgerHits = await searchConversations({ query: 'burger' });
+		expect(burgerHits.map((h) => h.id)).toEqual(['exact-burger', 'cheeseburger']);
+		expect(burgerHits[0].broad).toBeUndefined();
+		expect(burgerHits[1].broad).toBe(true);
+		expect(burgerHits[1].matchedTerms).toContain('cheeseburger');
+
+		// Quoted "burger" stays strictly exact and excludes cheeseburger
+		const quoted = await searchConversations({ query: '"burger"' });
+		expect(quoted.map((h) => h.id)).toEqual(['exact-burger']);
+
+		// 1-letter / 2-letter short prefixes do not trigger false suffix hits (`flight` != `light`, `sport`/`import` != `port`)
+		const lightHits = await searchConversations({ query: 'light' });
+		expect(lightHits.map((h) => h.id)).toEqual(['compound-light']);
+		expect(await searchConversations({ query: 'port' })).toEqual([]);
+	});
+
+	it('splits camelCase/PascalCase tokens and handles light verb inflections', async () => {
+		writeConv('camel', {
+			title: 'Code review',
+			messages: [{ role: 'assistant', content: 'Refactor searchHighlight and getUserById helpers.' }]
+		});
+		writeConv('bake', {
+			title: 'Kitchen',
+			messages: [{ role: 'user', content: 'Tips for baking sourdough bread cleanly' }]
+		});
+		writeConv('migrate', {
+			title: 'Database',
+			messages: [{ role: 'assistant', content: 'We migrated the schema yesterday.' }]
+		});
+
+		const camelHits = await searchConversations({ query: 'highlight' });
+		expect(camelHits.map((h) => h.id)).toEqual(['camel']);
+		expect(camelHits[0].matchedTerms).toContain('searchhighlight');
+
+		const userHits = await searchConversations({ query: 'user' });
+		expect(userHits.map((h) => h.id)).toEqual(['camel']);
+
+		// Quoted stays exact
+		expect(await searchConversations({ query: '"highlight"' })).toEqual([]);
+
+		// Inflections work both directions
+		expect((await searchConversations({ query: 'bake bread' })).map((h) => h.id)).toEqual(['bake']);
+		expect((await searchConversations({ query: 'migrate schema' })).map((h) => h.id)).toEqual(['migrate']);
+	});
+
+	it('indexes attachment filenames and folder names and supports search filter operators', async () => {
+		writeFileSync(
+			process.env.LITECHAT_FOLDERS!,
+			JSON.stringify({
+				folders: [
+					{ id: 'f-work', name: 'Work', parentId: null, createdAt: 1, updatedAt: 1 },
+					{ id: 'f-q4', name: 'Q4', parentId: 'f-work', createdAt: 1, updatedAt: 1 },
+					{ id: 'f-recipes', name: 'Recipes', parentId: null, createdAt: 1, updatedAt: 1 }
+				]
+			})
+		);
+
+		writeConv('c-att', {
+			title: 'Quarterly review',
+			folderId: 'f-q4',
+			updatedAt: 300,
+			attachments: [
+				{ id: 'a1', name: 'q4-budget.xlsx', size: 100, mime: 'application/vnd.ms-excel', isImage: false, state: 'ready', createdAt: 1 }
+			],
+			messages: [
+				{ role: 'user', content: 'Please summarize this spreadsheet.' },
+				{ role: 'assistant', content: 'Revenue grew 14% year over year.' }
+			]
+		});
+		writeConv('c-img', {
+			title: 'Dinner photo',
+			folderId: 'f-recipes',
+			updatedAt: 200,
+			attachments: [
+				{ id: 'a2', name: 'smash-burger.png', size: 100, mime: 'image/png', isImage: true, state: 'ready', createdAt: 1 }
+			],
+			messages: [
+				{ role: 'user', content: 'How do I make a great tangy sauce?' },
+				{ role: 'assistant', content: 'Mix mayo, pickles, and smoked paprika.' }
+			]
+		});
+		writeConv('c-unfiled', {
+			title: 'Revenue ideas',
+			folderId: null,
+			updatedAt: 100,
+			messages: [{ role: 'user', content: 'Just brainstorming.' }]
+		});
+
+		// Attachment filename search
+		const attHits = await searchConversations({ query: 'budget' });
+		expect(attHits.map((h) => h.id)).toEqual(['c-att']);
+		expect(attHits[0].matchedAttachment).toBe('q4-budget.xlsx');
+
+		// Folder name search + folder + message combination
+		const folderHits = await searchConversations({ query: 'recipes sauce' });
+		expect(folderHits.map((h) => h.id)).toEqual(['c-img']);
+
+		// Filter-only queries (no free text)
+		expect((await searchConversations({ query: 'has:file' })).map((h) => h.id)).toEqual(['c-att']);
+		expect((await searchConversations({ query: 'has:image' })).map((h) => h.id)).toEqual(['c-img']);
+		expect((await searchConversations({ query: 'has:attachment' })).map((h) => h.id)).toEqual(['c-att', 'c-img']);
+		expect((await searchConversations({ query: 'folder:Work' })).map((h) => h.id)).toEqual(['c-att']);
+		expect((await searchConversations({ query: 'folder:unfiled' })).map((h) => h.id)).toEqual(['c-unfiled']);
+
+		// Role filter (`from:`) and scope filter (`in:title`)
+		expect((await searchConversations({ query: 'from:assistant revenue' })).map((h) => h.id)).toEqual(['c-att']);
+		expect((await searchConversations({ query: 'from:user revenue' })).map((h) => h.id)).toEqual([]);
+		expect((await searchConversations({ query: 'in:title revenue' })).map((h) => h.id)).toEqual(['c-unfiled']);
+	});
+
+	it('returns all matchingMessageIndices and matchCount for multi-match chats and unions matched variants', async () => {
+		writeConv('multi', {
+			title: 'Food chat',
+			messages: [
+				{ role: 'user', content: 'First mention of burger here.' },
+				{ role: 'assistant', content: 'Unrelated filler reply.' },
+				{ role: 'user', content: 'Second mention of burgers too.' },
+				{ role: 'assistant', content: 'Another unrelated reply.' },
+				{ role: 'assistant', content: 'Third mention with a melted cheeseburger.' }
+			]
+		});
+
+		const hits = await searchConversations({ query: 'burger' });
+		expect(hits).toHaveLength(1);
+		expect(hits[0].matchingMessageIndices).toEqual([0, 2, 4]);
+		expect(hits[0].matchCount).toBe(3);
+		expect(hits[0].matchedTerms).toContain('burger');
+		expect(hits[0].matchedTerms).toContain('burgers');
+		expect(hits[0].matchedTerms).toContain('cheeseburger');
+	});
 });
 
 describe('parseQuery and editDistanceBounded helpers', () => {

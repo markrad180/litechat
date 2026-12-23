@@ -36,7 +36,7 @@
 		highlightTerms = undefined,
 		highlightPhrases = undefined,
 		highlightPrefixTerms = undefined,
-		highlightFading = false,
+		highlightActive = true,
 		busy = false,
 		tailoringLabel = undefined,
 		customTailors = [],
@@ -58,7 +58,7 @@
 		highlightTerms?: string[];
 		highlightPhrases?: string[];
 		highlightPrefixTerms?: string[];
-		highlightFading?: boolean;
+		highlightActive?: boolean;
 		busy?: boolean;
 		tailoringLabel?: string;
 		customTailors?: TailorPreset[];
@@ -376,17 +376,87 @@
 	let brokenThumbs = $state<Record<string, boolean>>({});
 
 	let mdEl: HTMLDivElement | null = $state(null);
-	let userContentEl: HTMLDivElement | null = $state(null);
 
-	// Word-level search jump highlighting: wraps only matching terms/phrases in <mark class="search-jump-mark">
-	// inside the rendered text nodes, tagging the first phrase or densest cluster as primary for scroll targeting.
+	// Declarative search highlighting for user messages (never mutates Svelte-owned Text nodes)
+	const highlightedUserParts = $derived.by(() => {
+		const hasHighlight =
+			message.role === 'user' &&
+			((highlightTerms && highlightTerms.length > 0) || (highlightPhrases && highlightPhrases.length > 0));
+		if (!hasHighlight) {
+			return userParts.map((p) => ({
+				href: p.href,
+				segs: [{ text: p.text, hit: false, isPrimary: false }]
+			}));
+		}
+		const hlOpts = {
+			wordBoundary: true,
+			phrases: highlightPhrases,
+			prefixTerms: highlightPrefixTerms
+		};
+		const hits: { partIdx: number; segIdx: number; offset: number; phraseHit: boolean; termKey: string }[] = [];
+		let docOffset = 0;
+		const parts = userParts.map((p, partIdx) => {
+			const rawSegs = splitJumpHighlight(p.text, highlightTerms ?? [], hlOpts);
+			let localOffset = 0;
+			const segs = rawSegs.map((seg, segIdx) => {
+				if (seg.hit) {
+					hits.push({
+						partIdx,
+						segIdx,
+						offset: docOffset + localOffset,
+						phraseHit: Boolean(seg.phraseHit),
+						termKey: seg.termKey ?? seg.text.toLowerCase()
+					});
+				}
+				localOffset += seg.text.length;
+				return { text: seg.text, hit: seg.hit, isPrimary: false };
+			});
+			docOffset += p.text.length;
+			return { href: p.href, segs };
+		});
+
+		if (highlightActive && hits.length > 0) {
+			let primary = hits[0];
+			const firstPhrase = hits.find((h) => h.phraseHit);
+			if (firstPhrase) {
+				primary = firstPhrase;
+			} else if (hits.length > 1) {
+				const counts = new Map<string, number>();
+				let left = 0;
+				let bestDistinct = 0;
+				let bestSpan = Infinity;
+				for (let right = 0; right < hits.length; right++) {
+					const rk = hits[right].termKey;
+					counts.set(rk, (counts.get(rk) ?? 0) + 1);
+					while (left < right && (counts.get(hits[left].termKey) ?? 0) > 1) {
+						const lk = hits[left].termKey;
+						counts.set(lk, (counts.get(lk) ?? 1) - 1);
+						left++;
+					}
+					const distinct = counts.size;
+					const span = hits[right].offset - hits[left].offset;
+					if (distinct > bestDistinct || (distinct === bestDistinct && span < bestSpan)) {
+						bestDistinct = distinct;
+						bestSpan = span;
+						primary = hits[left];
+					}
+				}
+			}
+			parts[primary.partIdx].segs[primary.segIdx].isPrimary = true;
+		}
+		return parts;
+	});
+
+	// Word-level search jump highlighting for assistant `{@html}` markdown output:
+	// wraps matching terms/phrases in <mark class="search-jump-mark">, tagging the primary target.
 	$effect(() => {
 		const terms = highlightTerms;
 		const phrases = highlightPhrases;
 		const prefixTerms = highlightPrefixTerms;
+		const isActive = highlightActive;
 		void html;
-		void contentText;
-		const container = message.role === 'assistant' ? mdEl : userContentEl;
+		if (message.role !== 'assistant') return;
+		const container = mdEl;
 		if (!container || ((!terms || terms.length === 0) && (!phrases || phrases.length === 0))) return;
 
 		const createdMarks: { el: HTMLElement; offset: number; phraseHit: boolean; termKey: string }[] = [];
@@ -432,8 +502,8 @@
 			node.parentNode?.replaceChild(frag, node);
 		}
 
-		// Pick the primary jump target: first phrase match, otherwise densest multi-term cluster
-		if (createdMarks.length > 0) {
+		// Pick the primary jump target when this message is the currently active search match
+		if (isActive && createdMarks.length > 0) {
 			let primaryEl = createdMarks[0].el;
 			const firstPhrase = createdMarks.find((m) => m.phraseHit);
 			if (firstPhrase) {
@@ -706,7 +776,6 @@
 	<div
 		class="msg {message.role}"
 		class:live={live}
-		class:search-fading={highlightFading}
 		data-msg-index={messageIndex !== null ? messageIndex : undefined}
 	>
 		{#if message.role === 'assistant'}
@@ -837,12 +906,14 @@
 					{/each}
 				</div>
 			{/if}
-			<div class="content" bind:this={userContentEl}>
-				{#each userParts as p, i (i)}
+			<div class="content">
+				{#each highlightedUserParts as p, i (i)}
 					{#if p.href}
-						<a href={p.href} target="_blank" rel="noopener noreferrer">{p.text}</a>
+						<a href={p.href} target="_blank" rel="noopener noreferrer">
+							{#each p.segs as seg, j (j)}{#if seg.hit}<mark class="search-jump-mark" class:search-jump-primary={seg.isPrimary}>{seg.text}</mark>{:else}{seg.text}{/if}{/each}
+						</a>
 					{:else}
-						{p.text}
+						{#each p.segs as seg, j (j)}{#if seg.hit}<mark class="search-jump-mark" class:search-jump-primary={seg.isPrimary}>{seg.text}</mark>{:else}{seg.text}{/if}{/each}
 					{/if}
 				{/each}
 			</div>

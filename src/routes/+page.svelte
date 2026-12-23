@@ -61,17 +61,27 @@
 	let searchQuery = $state('');
 	let draftFolderId = $state<string | null>(null);
 	let searchJump = $state<{
-		index: number;
+		convId: string;
+		matchIndices: number[];
+		activeIdx: number;
 		terms: string[];
 		phrases: string[];
 		prefixTerms: string[];
-		fading: boolean;
 	} | null>(null);
-	let jumpScrollOrigin: number | null = null;
-	let jumpArmed = false;
-	let jumpFadeTimer: ReturnType<typeof setTimeout> | null = null;
+	let matchBarEl: HTMLDivElement | null = $state(null);
 	let versionSlack = $state(0);
 	let active = $state<Conversation | null>(null);
+	const activeMatchBar = $derived(
+		searchJump && active && searchJump.convId === active.id && searchJump.matchIndices.length > 0
+			? searchJump
+			: null
+	);
+	const activeMatchMessageIndex = $derived(
+		activeMatchBar ? activeMatchBar.matchIndices[activeMatchBar.activeIdx] : null
+	);
+	const activeMatchIndexSet = $derived(
+		activeMatchBar ? new Set(activeMatchBar.matchIndices) : null
+	);
 	let streaming = $state(false);
 	let tailoring = $state<{
 		convId: string;
@@ -382,27 +392,10 @@
 	}
 
 	function clearSearchJump() {
-		if (jumpFadeTimer) clearTimeout(jumpFadeTimer);
-		jumpFadeTimer = null;
-		jumpArmed = false;
-		jumpScrollOrigin = null;
 		searchJump = null;
 	}
 
-	function armSearchJumpFade() {
-		if (!searchJump || searchJump.fading || jumpArmed) return;
-		jumpScrollOrigin = chatEl?.scrollTop ?? 0;
-		jumpArmed = true;
-	}
-
-	function scrollToMessage(
-		index: number,
-		terms: string[] = [],
-		phrases: string[] = [],
-		prefixTerms: string[] = []
-	) {
-		clearSearchJump();
-		searchJump = { index, terms, phrases, prefixTerms, fading: false };
+	function scrollToSearchMatch(index: number) {
 		void tick().then(() => {
 			requestAnimationFrame(() => {
 				const mark =
@@ -417,28 +410,138 @@
 		});
 	}
 
+	function stepSearchMatch(delta: 1 | -1) {
+		if (!activeMatchBar || activeMatchBar.matchIndices.length <= 1) return;
+		const len = activeMatchBar.matchIndices.length;
+		const nextIdx = (activeMatchBar.activeIdx + delta + len) % len;
+		searchJump = { ...activeMatchBar, activeIdx: nextIdx };
+		scrollToSearchMatch(activeMatchBar.matchIndices[nextIdx]);
+	}
+
+	// Dismiss match bar automatically when the sidebar search query is cleared
+	$effect(() => {
+		if (!searchQuery.trim() && untrack(() => searchJump !== null)) {
+			clearSearchJump();
+		}
+	});
+
+	// Keyboard shortcuts for stepping through matches (Cmd/Ctrl+G, F3, Esc)
+	$effect(() => {
+		if (!activeMatchBar) return;
+		const modalOpen =
+			showSettings ||
+			serversOpen ||
+			aboutOpen ||
+			Boolean(pendingDelete) ||
+			Boolean(pendingDeleteFolder) ||
+			pendingShutdown;
+		if (modalOpen) return;
+		const onKey = (e: KeyboardEvent) => {
+			if (((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'g') || e.key === 'F3') {
+				e.preventDefault();
+				stepSearchMatch(e.shiftKey ? -1 : 1);
+				return;
+			}
+			if (e.key === 'Escape') {
+				const tag = document.activeElement?.tagName;
+				if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+				e.preventDefault();
+				clearSearchJump();
+			}
+		};
+		window.addEventListener('keydown', onKey);
+		return () => window.removeEventListener('keydown', onKey);
+	});
+
+	// Roving tabindex fallback for the match toolbar when native `focusgroup` is unavailable
+	$effect(() => {
+		const bar = matchBarEl;
+		if (!bar || 'focusGroup' in HTMLElement.prototype) return;
+		const items = [...bar.querySelectorAll<HTMLButtonElement>('button')];
+		if (items.length === 0) return;
+		items.forEach((b, i) => (b.tabIndex = i === 0 ? 0 : -1));
+		const onFocusIn = (e: FocusEvent) => {
+			const target = e.target as HTMLButtonElement | null;
+			if (target && items.includes(target)) {
+				items.forEach((b) => (b.tabIndex = b === target ? 0 : -1));
+			}
+		};
+		const onKeyDown = (e: KeyboardEvent) => {
+			const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+			if (idx === -1) return;
+			const rtl = getComputedStyle(bar).direction === 'rtl';
+			let next = -1;
+			if (e.key === 'ArrowRight') next = (idx + (rtl ? -1 : 1) + items.length) % items.length;
+			else if (e.key === 'ArrowLeft') next = (idx + (rtl ? 1 : -1) + items.length) % items.length;
+			else if (e.key === 'Home') next = 0;
+			else if (e.key === 'End') next = items.length - 1;
+			if (next !== -1) {
+				e.preventDefault();
+				items[next].focus();
+			}
+		};
+		bar.addEventListener('focusin', onFocusIn);
+		bar.addEventListener('keydown', onKeyDown);
+		return () => {
+			bar.removeEventListener('focusin', onFocusIn);
+			bar.removeEventListener('keydown', onKeyDown);
+		};
+	});
+
+	function buildSearchJump(
+		convId: string,
+		targetMessageIndex: number | undefined,
+		terms: string[] = [],
+		phrases: string[] = [],
+		prefixTerms: string[] = [],
+		matchingMessageIndices?: number[]
+	) {
+		const indices =
+			matchingMessageIndices && matchingMessageIndices.length > 0
+				? [...new Set(matchingMessageIndices)].sort((a, b) => a - b)
+				: targetMessageIndex !== undefined
+					? [targetMessageIndex]
+					: [];
+		if (indices.length === 0) return null;
+		const preferred = targetMessageIndex !== undefined ? indices.indexOf(targetMessageIndex) : 0;
+		return {
+			convId,
+			matchIndices: indices,
+			activeIdx: preferred >= 0 ? preferred : 0,
+			terms,
+			phrases,
+			prefixTerms
+		};
+	}
+
 	async function openConversation(
 		id: string,
 		targetMessageIndex?: number,
 		terms?: string[],
 		phrases?: string[],
 		prefixTerms?: string[],
+		matchingMessageIndices?: number[],
 		force = false
 	) {
 		if (busy) return;
+		const nextJump = buildSearchJump(
+			id,
+			targetMessageIndex,
+			terms ?? [],
+			phrases ?? [],
+			prefixTerms ?? [],
+			matchingMessageIndices
+		);
 		if (active?.id === id && !force) {
-			if (targetMessageIndex !== undefined) scrollToMessage(targetMessageIndex, terms ?? [], phrases ?? [], prefixTerms ?? []);
+			if (nextJump) {
+				searchJump = nextJump;
+				scrollToSearchMatch(nextJump.matchIndices[nextJump.activeIdx]);
+			}
 			return;
 		}
 		clearSearchJump();
-		if (targetMessageIndex !== undefined) {
-			searchJump = {
-				index: targetMessageIndex,
-				terms: terms ?? [],
-				phrases: phrases ?? [],
-				prefixTerms: prefixTerms ?? [],
-				fading: false
-			};
+		if (nextJump) {
+			searchJump = nextJump;
 		}
 		active = await api<Conversation>(`/api/conversations/${id}`);
 		externalUpdateNote = false;
@@ -1090,11 +1193,12 @@
 	// Tool results come from toolResultsFor's global map, so merged pills still resolve.
 	const renderItems = $derived.by(() => {
 		const items: { key: string; msg: ChatMessage; messageIndex: number | null }[] = [];
+		const convKey = active?.id ?? 'draft';
 		const list = active?.messages ?? [];
 		let group: ChatMessage | null = null;
 		const flush = () => {
 			if (group) {
-				items.push({ key: `group-${items.length}`, msg: group, messageIndex: null });
+				items.push({ key: `${convKey}:group-${items.length}`, msg: group, messageIndex: null });
 				group = null;
 			}
 		};
@@ -1110,7 +1214,7 @@
 				continue;
 			}
 			flush();
-			items.push({ key: `${m.role}-${i}`, msg: m, messageIndex: i });
+			items.push({ key: `${convKey}:${m.role}-${i}`, msg: m, messageIndex: i });
 		}
 		flush();
 		return items;
@@ -1177,16 +1281,6 @@
 	function onChatScroll() {
 		if (!chatEl) return;
 		chatPinned = chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight < 8;
-		if (searchJump && !searchJump.fading && jumpArmed) {
-			if (jumpScrollOrigin === null) jumpScrollOrigin = chatEl.scrollTop;
-			if (Math.abs(chatEl.scrollTop - jumpScrollOrigin) > 36) {
-				searchJump = { ...searchJump, fading: true };
-				if (jumpFadeTimer) clearTimeout(jumpFadeTimer);
-				jumpFadeTimer = setTimeout(() => {
-					clearSearchJump();
-				}, 650);
-			}
-		}
 	}
 	// The Latest chip's way back: real scroll events flip chatPinned as the smooth
 	// glide reaches the bottom (the follow effect snaps the last few px). Lazy
@@ -1209,19 +1303,8 @@
 		void activeId; // conversation switch → jump to target message or land at the bottom
 		versionSlack = 0;
 		const jump = untrack(() => searchJump);
-		if (jump !== null) {
-			void tick().then(() => {
-				requestAnimationFrame(() => {
-					const mark =
-						(chatEl?.querySelector(`[data-msg-index="${jump.index}"] .search-jump-primary`) as HTMLElement | null) ??
-						(chatEl?.querySelector(`[data-msg-index="${jump.index}"] .search-jump-mark`) as HTMLElement | null);
-					const msgEl = chatEl?.querySelector(`[data-msg-index="${jump.index}"]`) as HTMLElement | null;
-					const target = mark ?? msgEl;
-					if (!target) return;
-					const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
-					target.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'center' });
-				});
-			});
+		if (jump !== null && jump.convId === activeId && jump.matchIndices.length > 0) {
+			scrollToSearchMatch(jump.matchIndices[jump.activeIdx]);
 			return;
 		}
 		if (chatEl) {
@@ -1627,8 +1710,53 @@
 			{#if externalUpdateNote && active}
 				<div class="sync-banner">
 					<span>This chat was updated on disk</span>
-					<button class="btn-ghost small" onclick={() => active && void openConversation(active.id, undefined, undefined, undefined, undefined, true)}>Reload</button>
+					<button class="btn-ghost small" onclick={() => active && void openConversation(active.id, undefined, undefined, undefined, undefined, undefined, true)}>Reload</button>
 					<button class="icon-btn" onclick={() => (externalUpdateNote = false)} aria-label="Dismiss">✕</button>
+				</div>
+			{/if}
+			{#if activeMatchBar}
+				<div
+					class="search-match-bar"
+					role="toolbar"
+					aria-label="Search matches"
+					{...({ focusgroup: 'toolbar wrap' } as Record<string, string>)}
+					bind:this={matchBarEl}
+					transition:fade={{ duration: 100 }}
+				>
+					<svg class="smb-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" /></svg>
+					<span class="smb-count" role="status" aria-live="polite">
+						{activeMatchBar.activeIdx + 1} / {activeMatchBar.matchIndices.length}
+					</span>
+					<span class="smb-sep" role="separator" aria-orientation="vertical"></span>
+					<button
+						type="button"
+						class="smb-btn"
+						aria-label="Previous match"
+						title="Previous match (Shift+F3)"
+						aria-disabled={activeMatchBar.matchIndices.length <= 1 ? 'true' : undefined}
+						onclick={() => stepSearchMatch(-1)}
+					>
+						<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 15-6-6-6 6" /></svg>
+					</button>
+					<button
+						type="button"
+						class="smb-btn"
+						aria-label="Next match"
+						title="Next match (F3)"
+						aria-disabled={activeMatchBar.matchIndices.length <= 1 ? 'true' : undefined}
+						onclick={() => stepSearchMatch(1)}
+					>
+						<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
+					</button>
+					<button
+						type="button"
+						class="smb-btn smb-close"
+						aria-label="Close match navigator"
+						title="Dismiss highlights (Esc)"
+						onclick={clearSearchJump}
+					>
+						<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
+					</button>
 				</div>
 			{/if}
 
@@ -1636,9 +1764,6 @@
 				class="chat-scroll"
 				bind:this={chatEl}
 				onscroll={onChatScroll}
-				onwheel={armSearchJumpFade}
-				ontouchstart={armSearchJumpFade}
-				onpointerdown={armSearchJumpFade}
 			>
 				<div class="thread" style:padding-bottom={versionSlack > 0 ? `${16 + versionSlack}px` : undefined}>
 					{#if (!active || active.messages.length === 0) && !sentText && !streaming}
@@ -1664,23 +1789,18 @@
 									item.messageIndex !== null &&
 									tailoring.messageIndex === item.messageIndex
 							)}
+							{@const isHighlightedMsg = Boolean(
+								activeMatchBar && item.messageIndex !== null && activeMatchIndexSet?.has(item.messageIndex)
+							)}
 							<Message
 								message={isTailoring && tailoring
 									? { ...item.msg, content: tailoring.liveText, reasoning: tailoring.liveReasoning }
 									: item.msg}
 								messageIndex={item.messageIndex}
-								highlightTerms={item.messageIndex !== null && searchJump?.index === item.messageIndex
-									? searchJump.terms
-									: undefined}
-								highlightPhrases={item.messageIndex !== null && searchJump?.index === item.messageIndex
-									? searchJump.phrases
-									: undefined}
-								highlightPrefixTerms={item.messageIndex !== null && searchJump?.index === item.messageIndex
-									? searchJump.prefixTerms
-									: undefined}
-								highlightFading={Boolean(
-									item.messageIndex !== null && searchJump?.index === item.messageIndex && searchJump.fading
-								)}
+								highlightTerms={isHighlightedMsg ? activeMatchBar?.terms : undefined}
+								highlightPhrases={isHighlightedMsg ? activeMatchBar?.phrases : undefined}
+								highlightPrefixTerms={isHighlightedMsg ? activeMatchBar?.prefixTerms : undefined}
+								highlightActive={isHighlightedMsg && activeMatchMessageIndex === item.messageIndex}
 								live={isTailoring}
 								tailoringLabel={isTailoring && tailoring ? tailoring.label : undefined}
 								busy={busy}

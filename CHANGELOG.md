@@ -2,6 +2,24 @@
 
 All notable changes to LiteChat are documented here.
 
+## [0.5.3] - 2026-12-23
+
+### Added
+
+- **Search filters & inline operators:** added a **Search filters** popover in the sidebar synced two-way with inline query operators (`folder:`, `has:file` / `has:image` / `has:attachment`, `from:user` / `from:assistant`, `in:title`, `is:starred`), supporting both combined and filter-only queries (e.g., `has:file`, `folder:Work`).
+- **In-chat search match navigator:** opening a search hit displays a floating match toolbar (`1 / N`) to step through every matching message in the conversation via buttons or keyboard shortcuts (`F3` / `Shift+F3`, `⌘G` / `Ctrl+G`, `Esc` to dismiss), paired with per-chat match count badges (`N matches`) and a result counter in the sidebar.
+- **Attachment filename & folder search:** the search index now covers attachment filenames (shown with highlighted attachment badges on results) and nested folder breadcrumb paths.
+
+### Changed
+
+- **Broader chat search recall & ranking:** added `camelCase` / `PascalCase` sub-token splitting (`highlight` → `searchHighlight`), safe English verb/adjective inflections (`bake` ↔ `baking`, `migrate` ↔ `migrated`), and length-gated compound-suffix matching (`burger` → `cheeseburger`), grouping broad compound matches under a **Related matches** divider while keeping quoted phrases strictly exact.
+- **Search UX polish:** keyboard arrow navigation (`↑` / `↓`) keeps the selected result scrolled into view, empty states display contextual hints, and in-chat match highlights remain active until search is cleared or the match navigator is dismissed.
+- **Dependencies:** updated `vite` from `8.3.5` to `8.4.5`.
+
+### Fixed
+
+- **Stale user-message highlights on chat switch:** moved user-message search highlighting from imperative DOM text-node mutation to declarative Svelte rendering and scoped thread item keys per conversation ID so clearing search and switching chats never leaves stale highlighted prompt text behind.
+
 ## [0.5.2] - 2026-12-22
 
 ### Changed

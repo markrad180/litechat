@@ -3,6 +3,13 @@ import path from 'node:path';
 import type { Conversation, Folder, SearchHit } from '#lib/types.js';
 import { folderBreadcrumb } from '#lib/folder-tree.js';
 import {
+	extractSearchFilters,
+	foldFilterValue,
+	type FromFilter,
+	type HasFilter,
+	type SearchFilters
+} from '#lib/search-filters.js';
+import {
 	buildPhraseRegex,
 	buildTermRegex,
 	foldText,
@@ -37,6 +44,13 @@ interface IndexedConv {
 	folderId: string | null;
 	pinned: boolean;
 	starred: boolean;
+	attachmentNames: string[];
+	attachmentFolded: string[];
+	attachmentTermFreqs: Map<string, number>;
+	hasFile: boolean;
+	hasImage: boolean;
+	hasAttachment: boolean;
+	camelParts: Map<string, Set<string>>;
 	messages: IndexedMessage[];
 	allTokens: Set<string>;
 }
@@ -66,10 +80,12 @@ interface ExpandedTerm {
 	queryRaw: string;
 	isSymbol: boolean;
 	allowPrefix: boolean;
-	/** matched vocab token -> match quality (1.0 exact, 0.92 plural, 0.4..0.75 prefix, 0.35..0.55 fuzzy) */
+	/** matched vocab token -> match quality (1.0 exact, 0.92 plural, 0.85 camelCase, 0.82 inflection, 0.4..0.75 prefix/suffix, 0.35..0.55 fuzzy) */
 	variants: Map<string, number>;
 	/** tokens in `variants` that matched via prefix (for boundary-aware client highlighting) */
 	prefixTokens: Set<string>;
+	/** tokens in `variants` that matched ONLY via compound-suffix expansion */
+	broadTokens: Set<string>;
 	/** conversation IDs containing at least one variant (or regex scan for rare unindexed symbols) */
 	convIds: Set<string>;
 	/** regex fallback when an unindexed symbol term wasn't tokenized as a standalone token */
@@ -90,6 +106,7 @@ interface FieldMatchInfo {
 	matchedPhrases: Set<string>;
 	bm25: number;
 	avgQuality: number;
+	usedBroad: boolean;
 }
 
 interface CandidateScore {
@@ -114,7 +131,12 @@ const HAS_WORD_CHAR_RE = /[\p{L}\p{N}]/u;
 const SYNC_THROTTLE_THRESHOLD = 100;
 const SYNC_TTL_MS = 3000;
 const MAX_PREFIX_EXPANSIONS = 40;
+const MAX_SUFFIX_EXPANSIONS = 25;
 const MAX_FUZZY_EXPANSIONS = 12;
+const CAMEL_WORD_RE = /[\p{L}\p{N}]+/gu;
+const HAS_UPPER_RE = /\p{Lu}/u;
+const HAS_LOWER_RE = /\p{Ll}/u;
+const CAMEL_SPLIT_RE = /(?<=\p{Ll})(?=\p{Lu})|(?<=\p{Lu})(?=\p{Lu}\p{Ll})/u;
 
 const STOPWORDS = new Set([
 	'a',
@@ -161,6 +183,7 @@ const STOPWORDS = new Set([
 
 const cache = new Map<string, IndexedConv>();
 const postings = new Map<string, Set<string>>();
+const folderConvs = new Map<string, Set<string>>();
 
 let cacheDir = '';
 let cacheInitialized = false;
@@ -170,7 +193,9 @@ let syncInFlight: Promise<void> | null = null;
 
 let vocabDirty = true;
 let sortedVocab: string[] = [];
+let sortedRevVocab: { rev: string; tok: string }[] = [];
 let vocabByLen = new Map<number, string[]>();
+let camelToFull = new Map<string, Set<string>>();
 
 let totalMsgCount = 0;
 let totalMsgTokens = 0;
@@ -179,22 +204,29 @@ let totalMsgTokens = 0;
 let cachedFoldersPath = '';
 let cachedFoldersMtimeMs = -1;
 let cachedFolderById = new Map<string, Folder>();
+let cachedFolderTermFreqs = new Map<string, Map<string, number>>();
+let cachedFolderTokenToIds = new Map<string, Set<string>>();
 
 export function invalidateSearchCache(): void {
 	cache.clear();
 	postings.clear();
+	folderConvs.clear();
 	cacheDir = '';
 	cacheInitialized = false;
 	lastSyncAt = 0;
 	lastDirMtimeMs = -1;
 	vocabDirty = true;
 	sortedVocab = [];
+	sortedRevVocab = [];
 	vocabByLen.clear();
+	camelToFull.clear();
 	totalMsgCount = 0;
 	totalMsgTokens = 0;
 	cachedFoldersPath = '';
 	cachedFoldersMtimeMs = -1;
 	cachedFolderById = new Map();
+	cachedFolderTermFreqs = new Map();
+	cachedFolderTokenToIds = new Map();
 }
 
 onStorageSwitch(invalidateSearchCache);
@@ -270,6 +302,28 @@ function tokenizeField(folded: string): { termFreqs: Map<string, number>; tokenC
 	return { termFreqs, tokenCount };
 }
 
+function extractCamelParts(rawText: string, out: Map<string, Set<string>>): void {
+	CAMEL_WORD_RE.lastIndex = 0;
+	let m: RegExpExecArray | null;
+	while ((m = CAMEL_WORD_RE.exec(rawText)) !== null) {
+		const w = m[0];
+		if (w.length < 4 || !HAS_UPPER_RE.test(w) || !HAS_LOWER_RE.test(w)) continue;
+		const parts = w.split(CAMEL_SPLIT_RE);
+		if (parts.length < 2) continue;
+		const full = foldText(w);
+		for (const p of parts) {
+			const fp = foldText(p);
+			if (fp.length < 2 || fp === full) continue;
+			let set = out.get(fp);
+			if (!set) {
+				set = new Set<string>();
+				out.set(fp, set);
+			}
+			set.add(full);
+		}
+	}
+}
+
 function removeIndexedConv(id: string): void {
 	const existing = cache.get(id);
 	if (!existing) return;
@@ -282,6 +336,14 @@ function removeIndexedConv(id: string): void {
 			vocabDirty = true;
 		}
 	}
+	if (existing.folderId) {
+		const fset = folderConvs.get(existing.folderId);
+		if (fset) {
+			fset.delete(id);
+			if (fset.size === 0) folderConvs.delete(existing.folderId);
+		}
+	}
+	if (existing.camelParts.size > 0) vocabDirty = true;
 	for (const msg of existing.messages) {
 		totalMsgCount--;
 		totalMsgTokens -= msg.tokenCount;
@@ -304,6 +366,31 @@ function upsertIndexedConv(conv: Conversation, mtimeMs: number): void {
 	const titleFolded = foldText(title);
 	const titleToks = tokenizeField(titleFolded);
 	const allTokens = new Set<string>(titleToks.termFreqs.keys());
+	const camelParts = new Map<string, Set<string>>();
+	extractCamelParts(title, camelParts);
+
+	// Index ready attachment filenames & metadata flags
+	const attachmentNames: string[] = [];
+	const attachmentFolded: string[] = [];
+	const attachmentTermFreqs = new Map<string, number>();
+	let hasFile = false;
+	let hasImage = false;
+	if (Array.isArray(conv.attachments)) {
+		for (const att of conv.attachments) {
+			if (!att || att.state === 'error' || typeof att.name !== 'string' || !att.name.trim()) continue;
+			attachmentNames.push(att.name);
+			const fName = foldText(att.name);
+			attachmentFolded.push(fName);
+			const attToks = tokenizeField(fName);
+			for (const [k, c] of attToks.termFreqs) {
+				attachmentTermFreqs.set(k, (attachmentTermFreqs.get(k) ?? 0) + c);
+				allTokens.add(k);
+			}
+			extractCamelParts(att.name, camelParts);
+			if (att.isImage) hasImage = true;
+			else hasFile = true;
+		}
+	}
 
 	const messages: IndexedMessage[] = [];
 	for (let i = 0; i < conv.messages.length; i++) {
@@ -312,6 +399,7 @@ function upsertIndexedConv(conv: Conversation, mtimeMs: number): void {
 			const folded = foldText(msg.content);
 			const toks = tokenizeField(folded);
 			for (const k of toks.termFreqs.keys()) allTokens.add(k);
+			extractCamelParts(msg.content, camelParts);
 			messages.push({
 				index: i,
 				role: msg.role,
@@ -325,6 +413,7 @@ function upsertIndexedConv(conv: Conversation, mtimeMs: number): void {
 		}
 	}
 
+	const folderId = conv.folderId ?? null;
 	const entry: IndexedConv = {
 		mtimeMs,
 		id: conv.id,
@@ -333,14 +422,30 @@ function upsertIndexedConv(conv: Conversation, mtimeMs: number): void {
 		titleTokenCount: titleToks.tokenCount,
 		titleTermFreqs: titleToks.termFreqs,
 		updatedAt: typeof conv.updatedAt === 'number' ? conv.updatedAt : 0,
-		folderId: conv.folderId ?? null,
+		folderId,
 		pinned: Boolean(conv.pinned),
 		starred: Boolean(conv.starred),
+		attachmentNames,
+		attachmentFolded,
+		attachmentTermFreqs,
+		hasFile,
+		hasImage,
+		hasAttachment: hasFile || hasImage,
+		camelParts,
 		messages,
 		allTokens
 	};
 
 	cache.set(conv.id, entry);
+	if (folderId) {
+		let fset = folderConvs.get(folderId);
+		if (!fset) {
+			fset = new Set<string>();
+			folderConvs.set(folderId, fset);
+		}
+		fset.add(conv.id);
+	}
+	if (camelParts.size > 0) vocabDirty = true;
 	for (const tok of allTokens) {
 		let set = postings.get(tok);
 		if (!set) {
@@ -365,6 +470,25 @@ onConversationChange((ev: ConversationChangeEvent) => {
 // Cache & Folder Sync
 // ---------------------------------------------------------------------------
 
+function rebuildFolderTokenIndex(folderById: Map<string, Folder>): void {
+	cachedFolderTermFreqs = new Map();
+	cachedFolderTokenToIds = new Map();
+	for (const f of folderById.values()) {
+		const crumb = folderBreadcrumb(f.id, folderById) ?? f.name;
+		const folded = foldText(crumb);
+		const { termFreqs } = tokenizeField(folded);
+		cachedFolderTermFreqs.set(f.id, termFreqs);
+		for (const tok of termFreqs.keys()) {
+			let set = cachedFolderTokenToIds.get(tok);
+			if (!set) {
+				set = new Set<string>();
+				cachedFolderTokenToIds.set(tok, set);
+			}
+			set.add(f.id);
+		}
+	}
+}
+
 async function getFolderMap(): Promise<Map<string, Folder>> {
 	const file = getFoldersPath();
 	try {
@@ -376,11 +500,14 @@ async function getFolderMap(): Promise<Map<string, Folder>> {
 		cachedFoldersPath = file;
 		cachedFoldersMtimeMs = st.mtimeMs;
 		cachedFolderById = new Map(folders.map((f) => [f.id, f]));
+		rebuildFolderTokenIndex(cachedFolderById);
 		return cachedFolderById;
 	} catch {
 		cachedFoldersPath = file;
 		cachedFoldersMtimeMs = -1;
 		cachedFolderById = new Map();
+		cachedFolderTermFreqs = new Map();
+		cachedFolderTokenToIds = new Map();
 		return cachedFolderById;
 	}
 }
@@ -592,14 +719,48 @@ export function parseQuery(rawQuery: string): ParsedQuery {
 // Vocabulary Lookup, Safe Plurals, Prefix & Damerau-Levenshtein Fuzzy
 // ---------------------------------------------------------------------------
 
+function reverseStr(s: string): string {
+	// Fast path for ASCII strings
+	let ascii = true;
+	for (let i = 0; i < s.length; i++) {
+		if (s.charCodeAt(i) > 127) {
+			ascii = false;
+			break;
+		}
+	}
+	if (ascii) {
+		let out = '';
+		for (let i = s.length - 1; i >= 0; i--) out += s[i];
+		return out;
+	}
+	return [...s].reverse().join('');
+}
+
 function ensureVocab(): void {
 	if (!vocabDirty) return;
 	sortedVocab = [...postings.keys()].sort();
 	vocabByLen.clear();
+	sortedRevVocab = [];
 	for (const tok of sortedVocab) {
 		const arr = vocabByLen.get(tok.length);
 		if (arr) arr.push(tok);
 		else vocabByLen.set(tok.length, [tok]);
+		if (!HAS_NON_WORD_RE.test(tok)) {
+			sortedRevVocab.push({ rev: reverseStr(tok), tok });
+		}
+	}
+	sortedRevVocab.sort((a, b) => (a.rev < b.rev ? -1 : a.rev > b.rev ? 1 : 0));
+
+	camelToFull.clear();
+	for (const entry of cache.values()) {
+		for (const [part, fullSet] of entry.camelParts) {
+			let dest = camelToFull.get(part);
+			if (!dest) {
+				dest = new Set<string>();
+				camelToFull.set(part, dest);
+			}
+			for (const full of fullSet) dest.add(full);
+		}
 	}
 	vocabDirty = false;
 }
@@ -632,6 +793,120 @@ function getSafePlurals(word: string): string[] {
 		out.push(word.slice(0, -1));
 	}
 	return out;
+}
+
+/**
+ * Light, safe English verb/adjective inflections (-ing, -ed, -ied, -er) for words >= 4 chars.
+ * All candidates are verified against `postings` in O(1), so bogus stems are ignored.
+ */
+function getSafeInflections(word: string): string[] {
+	if (word.length < 4 || HAS_NON_WORD_RE.test(word)) return [];
+	const out = new Set<string>();
+
+	// Forward: base -> inflected
+	out.add(`${word}ing`);
+	out.add(`${word}ed`);
+	out.add(`${word}er`);
+	if (word.endsWith('e') && !word.endsWith('ee')) {
+		out.add(`${word.slice(0, -1)}ing`);
+		out.add(`${word}d`);
+		out.add(`${word}r`);
+	}
+	if (/[^aeiou]y$/.test(word)) {
+		const stem = word.slice(0, -1);
+		out.add(`${stem}ied`);
+		out.add(`${stem}ier`);
+	}
+	if (/[aeiou][bcdfghlmnprstvwz]$/.test(word)) {
+		const doubled = word + word[word.length - 1];
+		out.add(`${doubled}ing`);
+		out.add(`${doubled}ed`);
+	}
+
+	// Reverse: inflected -> base + sibling inflections
+	if (word.endsWith('ing') && word.length >= 6) {
+		const stem = word.slice(0, -3);
+		out.add(stem);
+		out.add(`${stem}e`);
+		out.add(`${stem}ed`);
+		out.add(`${stem}s`);
+		out.add(`${stem}es`);
+		if (stem.length >= 4 && stem[stem.length - 1] === stem[stem.length - 2]) {
+			const short = stem.slice(0, -1);
+			out.add(short);
+			out.add(`${short}s`);
+			out.add(`${short}ed`);
+		}
+	}
+	if (word.endsWith('ied') && word.length >= 5) {
+		const stem = word.slice(0, -3);
+		out.add(`${stem}y`);
+		out.add(`${stem}ying`);
+		out.add(`${stem}ies`);
+	}
+	if (word.endsWith('ed') && word.length >= 5) {
+		const stem = word.slice(0, -2);
+		out.add(stem);
+		out.add(`${stem}e`);
+		out.add(`${stem}ing`);
+		out.add(`${stem}s`);
+		if (stem.length >= 4 && stem[stem.length - 1] === stem[stem.length - 2]) {
+			const short = stem.slice(0, -1);
+			out.add(short);
+			out.add(`${short}s`);
+			out.add(`${short}ing`);
+		}
+	}
+	if (word.endsWith('er') && word.length >= 6) {
+		const stem = word.slice(0, -2);
+		out.add(stem);
+		out.add(`${stem}e`);
+	}
+
+	out.delete(word);
+	return [...out];
+}
+
+/**
+ * Finds compound words ending with `term` (or its safe plural/singular form),
+ * e.g. `burger` -> `cheeseburger`, `cheeseburgers`, `hamburger`.
+ * Gated to words >= 4 chars with a minimum prefix length (>= 3 for 4-char terms,
+ * >= 2 for 5+ char terms) to avoid short-word false positives like `bar` -> `sidebar`
+ * or `port` -> `sport`/`import`.
+ */
+function findSuffixTokens(term: string, maxMatches = MAX_SUFFIX_EXPANSIONS): string[] {
+	if (term.length < 4 || HAS_NON_WORD_RE.test(term)) return [];
+	ensureVocab();
+	const minPrefixLen = term.length === 4 ? 3 : 2;
+	const suffixes = [term, ...getSafePlurals(term).filter((p) => p.length >= 4)];
+	const found = new Set<string>();
+
+	for (const suf of suffixes) {
+		const revSuf = reverseStr(suf);
+		let lo = 0;
+		let hi = sortedRevVocab.length;
+		while (lo < hi) {
+			const mid = (lo + hi) >>> 1;
+			if (sortedRevVocab[mid].rev < revSuf) lo = mid + 1;
+			else hi = mid;
+		}
+		for (let i = lo; i < sortedRevVocab.length; i++) {
+			const { rev, tok } = sortedRevVocab[i];
+			if (!rev.startsWith(revSuf)) break;
+			if (tok === term) continue;
+			if (tok.length < suf.length + minPrefixLen) continue;
+			found.add(tok);
+		}
+	}
+
+	const matches = [...found];
+	if (matches.length > maxMatches) {
+		matches.sort(
+			(a, b) => a.length - b.length || (postings.get(b)?.size ?? 0) - (postings.get(a)?.size ?? 0)
+		);
+		return matches.slice(0, maxMatches);
+	}
+	return matches;
 }
 
 function findPrefixTokens(
@@ -749,20 +1024,53 @@ function computeIdf(df: number, totalDocs: number): number {
 
 function expandTerm(
 	tok: QueryToken,
-	opts: { allowPlural: boolean; allowPrefix: boolean; allowFuzzy: boolean; fuzzyOnlyIfMissing?: boolean }
+	opts: {
+		allowPlural: boolean;
+		allowInflection?: boolean;
+		allowCompound?: boolean;
+		allowPrefix: boolean;
+		allowFuzzy: boolean;
+		fuzzyOnlyIfMissing?: boolean;
+		includeFolders?: boolean;
+	}
 ): ExpandedTerm {
 	const variants = new Map<string, number>();
 	const prefixTokens = new Set<string>();
+	const broadTokens = new Set<string>();
 	const convIds = new Set<string>();
 	const totalDocs = cache.size;
 
-	const addVariant = (v: string, quality: number, isPrefix = false) => {
+	const addVariant = (v: string, quality: number, flags?: { isPrefix?: boolean; isBroad?: boolean }) => {
 		const set = postings.get(v);
-		if (!set || set.size === 0) return;
+		let addedAny = false;
+		if (set && set.size > 0) {
+			for (const id of set) convIds.add(id);
+			addedAny = true;
+		}
+		if (opts.includeFolders) {
+			const fIds = cachedFolderTokenToIds.get(v);
+			if (fIds) {
+				for (const fid of fIds) {
+					const cIds = folderConvs.get(fid);
+					if (cIds && cIds.size > 0) {
+						for (const id of cIds) convIds.add(id);
+						addedAny = true;
+					}
+				}
+			}
+		}
+		if (!addedAny) return;
+
 		const prev = variants.get(v);
-		if (prev === undefined || quality > prev) variants.set(v, quality);
-		if (isPrefix) prefixTokens.add(v);
-		for (const id of set) convIds.add(id);
+		if (prev === undefined || quality > prev) {
+			variants.set(v, quality);
+			if (flags?.isBroad) {
+				if (prev === undefined) broadTokens.add(v);
+			} else {
+				broadTokens.delete(v);
+			}
+		}
+		if (flags?.isPrefix) prefixTokens.add(v);
 	};
 
 	// 1. Exact match
@@ -779,26 +1087,59 @@ function expandTerm(
 		}
 	}
 
-	const hadExactOrPlural = convIds.size > 0;
-
-	// 3. Prefix match (word-start only; for symbols like `$sta` or `quantum_pine`, only when exact didn't match)
-	if (opts.allowPrefix && (!tok.isSymbol || !hadExactOrPlural)) {
-		for (const pref of findPrefixTokens(tok.raw, MAX_PREFIX_EXPANSIONS, tok.isSymbol)) {
-			if (variants.has(pref)) continue;
-			const ratio = tok.raw.length / pref.length;
-			addVariant(pref, 0.4 + 0.35 * ratio, true);
+	// 3. CamelCase / PascalCase sub-token match (`highlight` -> `searchHighlight`)
+	if (opts.allowCompound && !tok.isSymbol && tok.raw.length >= 2) {
+		ensureVocab();
+		const camelKeys = [tok.raw, ...(opts.allowPlural ? getSafePlurals(tok.raw) : [])];
+		for (const ck of camelKeys) {
+			const fullTokens = camelToFull.get(ck);
+			if (!fullTokens) continue;
+			for (const full of fullTokens) {
+				if (!variants.has(full)) {
+					addVariant(full, ck === tok.raw ? 0.85 : 0.8);
+				}
+			}
 		}
 	}
 
-	// 4. Fuzzy typo expansion (when requested)
-	if (opts.allowFuzzy && !tok.isSymbol && (!opts.fuzzyOnlyIfMissing || !hadExactOrPlural)) {
+	// 4. Light verb/adjective inflection (`baking` <-> `bake`, `migrated` <-> `migrate`)
+	if (opts.allowInflection && !tok.isSymbol) {
+		for (const inf of getSafeInflections(tok.raw)) {
+			if (!variants.has(inf)) {
+				addVariant(inf, 0.82);
+			}
+		}
+	}
+
+	const hadStrongMatch = convIds.size > 0;
+
+	// 5. Prefix match (word-start only; for symbols like `$sta` or `quantum_pine`, only when exact didn't match)
+	if (opts.allowPrefix && (!tok.isSymbol || !hadStrongMatch)) {
+		for (const pref of findPrefixTokens(tok.raw, MAX_PREFIX_EXPANSIONS, tok.isSymbol)) {
+			if (variants.has(pref)) continue;
+			const ratio = tok.raw.length / pref.length;
+			addVariant(pref, 0.4 + 0.35 * ratio, { isPrefix: true });
+		}
+	}
+
+	// 6. Compound suffix match (`burger` -> `cheeseburger`, `cheeseburgers`)
+	if (opts.allowCompound && !tok.isSymbol && tok.raw.length >= 4) {
+		for (const suf of findSuffixTokens(tok.raw, MAX_SUFFIX_EXPANSIONS)) {
+			if (variants.has(suf)) continue;
+			const ratio = tok.raw.length / suf.length;
+			addVariant(suf, 0.42 + 0.24 * ratio, { isBroad: true });
+		}
+	}
+
+	// 7. Fuzzy typo expansion (when requested)
+	if (opts.allowFuzzy && !tok.isSymbol && (!opts.fuzzyOnlyIfMissing || !hadStrongMatch)) {
 		for (const { token, dist } of findFuzzyTokens(tok.raw)) {
 			if (variants.has(token)) continue;
 			addVariant(token, dist === 1 ? 0.55 : 0.35);
 		}
 	}
 
-	// 5. Fallback regex scan for rare unindexed symbol fragments (e.g. `a+b` inside `x=a+b`)
+	// 8. Fallback regex scan for rare unindexed symbol fragments (e.g. `a+b` inside `x=a+b`)
 	let fallbackRegex: RegExp | undefined;
 	if (tok.isSymbol && convIds.size === 0) {
 		const re = buildTermRegex(tok.raw, { wordBoundary: true, prefix: opts.allowPrefix && tok.allowPrefix });
@@ -820,6 +1161,7 @@ function expandTerm(
 		allowPrefix: opts.allowPrefix,
 		variants,
 		prefixTokens,
+		broadTokens,
 		convIds,
 		fallbackRegex,
 		idf
@@ -830,24 +1172,38 @@ function expandTerm(
 // Field Matching, Proximity & BM25 Scoring
 // ---------------------------------------------------------------------------
 
+interface TermFieldMatch {
+	tf: number;
+	quality: number;
+	matchedToken: string;
+	matchedTokens: string[];
+	isPrefix: boolean;
+	isBroad: boolean;
+}
+
 function matchTermInField(
 	et: ExpandedTerm,
 	termFreqs: Map<string, number>,
 	foldedText: string
-): { tf: number; quality: number; matchedToken: string; isPrefix: boolean } | null {
+): TermFieldMatch | null {
 	let bestQuality = 0;
 	let bestToken = '';
 	let bestIsPrefix = false;
+	let bestIsBroad = false;
 	let totalTf = 0;
+	const matchedTokens: string[] = [];
 
 	for (const [v, q] of et.variants) {
 		const c = termFreqs.get(v);
 		if (c) {
 			totalTf += c;
+			const isPref = et.prefixTokens.has(v);
+			matchedTokens.push(isPref ? et.queryRaw : v);
 			if (q > bestQuality) {
 				bestQuality = q;
 				bestToken = v;
-				bestIsPrefix = et.prefixTokens.has(v);
+				bestIsPrefix = isPref;
+				bestIsBroad = et.broadTokens.has(v);
 			}
 		}
 	}
@@ -857,7 +1213,9 @@ function matchTermInField(
 			tf: totalTf,
 			quality: bestQuality,
 			matchedToken: bestIsPrefix ? et.queryRaw : bestToken,
-			isPrefix: bestIsPrefix
+			matchedTokens,
+			isPrefix: bestIsPrefix,
+			isBroad: bestIsBroad
 		};
 	}
 
@@ -869,7 +1227,14 @@ function matchTermInField(
 			if (count >= 10) break;
 		}
 		if (count > 0) {
-			return { tf: count, quality: 1.0, matchedToken: et.queryRaw, isPrefix: false };
+			return {
+				tf: count,
+				quality: 1.0,
+				matchedToken: et.queryRaw,
+				matchedTokens: [et.queryRaw],
+				isPrefix: false,
+				isBroad: false
+			};
 		}
 	}
 
@@ -1095,8 +1460,10 @@ interface PassOptions {
 	phrases: PhraseClause[];
 	terms: QueryToken[];
 	autoPhraseTokens: QueryToken[];
-	starred: boolean;
+	filters: SearchFilters;
 	allowPlural: boolean;
+	allowInflection?: boolean;
+	allowCompound?: boolean;
 	allowLastPrefix: boolean;
 	allowFuzzy: boolean;
 	fuzzyOnlyIfMissing?: boolean;
@@ -1105,9 +1472,84 @@ interface PassOptions {
 	nowMs: number;
 }
 
+function matchesConvFilters(
+	entry: IndexedConv,
+	filters: SearchFilters,
+	folderById: Map<string, Folder>
+): boolean {
+	if (filters.starred && !entry.starred) return false;
+	if (filters.has === 'file' && !entry.hasFile) return false;
+	if (filters.has === 'image' && !entry.hasImage) return false;
+	if (filters.has === 'attachment' && !entry.hasAttachment) return false;
+	if (filters.folder) {
+		const target = foldFilterValue(filters.folder);
+		if (target === 'unfiled' || target === 'none') {
+			if (entry.folderId && folderById.has(entry.folderId)) return false;
+		} else {
+			if (!entry.folderId) return false;
+			if (entry.folderId !== filters.folder) {
+				const crumb = folderBreadcrumb(entry.folderId, folderById);
+				if (!crumb || !foldText(crumb).includes(target)) return false;
+			}
+		}
+	}
+	return true;
+}
+
+function addTermMatchesToSet(
+	m: TermFieldMatch,
+	matchedTerms: Set<string>,
+	prefixTerms: Set<string>
+): void {
+	for (const tok of m.matchedTokens) matchedTerms.add(tok);
+	matchedTerms.add(m.matchedToken);
+	if (m.isPrefix) prefixTerms.add(m.matchedToken);
+}
+
+function findMatchingAttachmentName(
+	entry: IndexedConv,
+	compiledPhrases: CompiledPhrase[],
+	expandedTerms: ExpandedTerm[],
+	hasFilter?: HasFilter
+): string | undefined {
+	if (entry.attachmentNames.length === 0) return undefined;
+	if (compiledPhrases.length === 0 && expandedTerms.length === 0) {
+		// Filter-only fallback: pick first matching attachment
+		if (hasFilter === 'image') {
+			const idx = entry.attachmentNames.findIndex((_, i) => /\.(png|jpe?g|webp|gif|bmp|svg)$/i.test(entry.attachmentNames[i]));
+			return idx >= 0 ? entry.attachmentNames[idx] : entry.attachmentNames[0];
+		}
+		if (hasFilter === 'file') {
+			const idx = entry.attachmentNames.findIndex((_, i) => !/\.(png|jpe?g|webp|gif|bmp|svg)$/i.test(entry.attachmentNames[i]));
+			return idx >= 0 ? entry.attachmentNames[idx] : entry.attachmentNames[0];
+		}
+		return entry.attachmentNames[0];
+	}
+	let bestName: string | undefined;
+	let bestHits = 0;
+	for (let i = 0; i < entry.attachmentNames.length; i++) {
+		const folded = entry.attachmentFolded[i];
+		const { termFreqs } = tokenizeField(folded);
+		let hits = 0;
+		for (const cp of compiledPhrases) {
+			if (regexMatches(cp.regex, folded)) hits++;
+		}
+		for (const et of expandedTerms) {
+			if (matchTermInField(et, termFreqs, folded)) hits++;
+		}
+		if (hits > bestHits) {
+			bestHits = hits;
+			bestName = entry.attachmentNames[i];
+		}
+	}
+	return bestName;
+}
+
 function runSearchPass(opts: PassOptions): CandidateScore[] {
-	const { phrases, terms, autoPhraseTokens, starred, folderById, nowMs } = opts;
+	const { phrases, terms, autoPhraseTokens, filters, folderById, nowMs } = opts;
 	if (phrases.length === 0 && terms.length === 0) return [];
+
+	const includeFolders = !filters.inTitle && !filters.from;
 
 	// 1. Compile quoted phrases
 	const compiledPhrases: CompiledPhrase[] = [];
@@ -1128,9 +1570,12 @@ function runSearchPass(opts: PassOptions): CandidateScore[] {
 	const expandedTerms: ExpandedTerm[] = terms.map((tok) =>
 		expandTerm(tok, {
 			allowPlural: opts.allowPlural,
+			allowInflection: opts.allowInflection ?? false,
+			allowCompound: opts.allowCompound ?? false,
 			allowPrefix: opts.allowLastPrefix && tok.allowPrefix,
 			allowFuzzy: opts.allowFuzzy,
-			fuzzyOnlyIfMissing: opts.fuzzyOnlyIfMissing
+			fuzzyOnlyIfMissing: opts.fuzzyOnlyIfMissing,
+			includeFolders
 		})
 	);
 
@@ -1143,8 +1588,11 @@ function runSearchPass(opts: PassOptions): CandidateScore[] {
 			phraseFilterExpansions.push(
 				expandTerm(tok, {
 					allowPlural: false,
+					allowInflection: false,
+					allowCompound: false,
 					allowPrefix: isLastUnclosed,
-					allowFuzzy: false
+					allowFuzzy: false,
+					includeFolders
 				})
 			);
 		}
@@ -1160,7 +1608,7 @@ function runSearchPass(opts: PassOptions): CandidateScore[] {
 	for (const id of allFilters[0].convIds) {
 		const entry = cache.get(id);
 		if (!entry) continue;
-		if (starred && !entry.starred) continue;
+		if (!matchesConvFilters(entry, filters, folderById)) continue;
 		let ok = true;
 		for (let i = 1; i < allFilters.length; i++) {
 			if (!allFilters[i].convIds.has(id)) {
@@ -1194,14 +1642,21 @@ function runSearchPass(opts: PassOptions): CandidateScore[] {
 	for (const id of candidateIds) {
 		const entry = cache.get(id)!;
 		const recency = recencyBonus(entry.updatedAt, nowMs);
+		const folderPath = folderBreadcrumb(entry.folderId, folderById);
+		const folderFolded = folderPath ? foldText(folderPath) : '';
+		const folderTermFreqs = entry.folderId ? cachedFolderTermFreqs.get(entry.folderId) : undefined;
 
-		// Evaluate title coverage
-		const titlePhraseHits: boolean[] = compiledPhrases.map((cp) => regexMatches(cp.regex, entry.titleFolded));
-		const titleTermMatches = expandedTerms.map((et) =>
-			matchTermInField(et, entry.titleTermFreqs, entry.titleFolded)
-		);
+		// Evaluate title coverage (skipped when `from:` explicitly restricts to message roles)
+		const titlePhraseHits: boolean[] = filters.from
+			? compiledPhrases.map(() => false)
+			: compiledPhrases.map((cp) => regexMatches(cp.regex, entry.titleFolded));
+		const titleTermMatches = filters.from
+			? expandedTerms.map(() => null)
+			: expandedTerms.map((et) => matchTermInField(et, entry.titleTermFreqs, entry.titleFolded));
 		const titleCoversAll =
-			titlePhraseHits.every(Boolean) && titleTermMatches.every((m) => m !== null);
+			!filters.from &&
+			titlePhraseHits.every(Boolean) &&
+			titleTermMatches.every((m) => m !== null);
 
 		let bestScore = -1;
 		let bestHit: SearchHit | null = null;
@@ -1210,6 +1665,7 @@ function runSearchPass(opts: PassOptions): CandidateScore[] {
 		if (titleCoversAll) {
 			let bm25Sum = 0;
 			let qualSum = 0;
+			let usedBroad = false;
 			const matchedTerms = new Set<string>();
 			const prefixTerms = new Set<string>();
 			const matchedPhrases = new Set<string>();
@@ -1225,10 +1681,30 @@ function runSearchPass(opts: PassOptions): CandidateScore[] {
 			}
 			for (let i = 0; i < expandedTerms.length; i++) {
 				const m = titleTermMatches[i]!;
-				matchedTerms.add(m.matchedToken);
-				if (m.isPrefix) prefixTerms.add(m.matchedToken);
+				addTermMatchesToSet(m, matchedTerms, prefixTerms);
+				if (m.isBroad) usedBroad = true;
 				qualSum += m.quality;
 				bm25Sum += bm25TermScore(m.tf, expandedTerms[i].idf, entry.titleTokenCount, 5);
+			}
+
+			// Also collect matching message indices so clicking a title hit enables in-chat stepping
+			const matchingMessageIndices: number[] = [];
+			if (!filters.inTitle) {
+				for (const msg of entry.messages) {
+					const tMatches = expandedTerms.map((et) => matchTermInField(et, msg.termFreqs, msg.folded));
+					const pFlags = compiledPhrases.map((cp) => {
+						const hasTokens = cp.clause.allowLastPrefix
+							? true
+							: cp.filterTokens.every((tok) => tok.isSymbol || msg.termFreqs.has(tok.raw));
+						return hasTokens && regexMatches(cp.regex, msg.folded);
+					});
+					if (pFlags.every(Boolean) && tMatches.every((m) => m !== null)) {
+						matchingMessageIndices.push(msg.index);
+						for (const tm of tMatches) {
+							if (tm) addTermMatchesToSet(tm, matchedTerms, prefixTerms);
+						}
+					}
+				}
 			}
 
 			const avgQual = qualSum / Math.max(totalClauseCount, 1);
@@ -1255,53 +1731,62 @@ function runSearchPass(opts: PassOptions): CandidateScore[] {
 				title: entry.title,
 				updatedAt: entry.updatedAt,
 				folderId: entry.folderId,
-				folderPath: folderBreadcrumb(entry.folderId, folderById),
+				folderPath,
 				pinned: entry.pinned,
 				starred: entry.starred,
 				matchType: 'title',
+				...(matchingMessageIndices.length > 0
+					? { matchingMessageIndices, matchCount: matchingMessageIndices.length }
+					: {}),
 				matchedTerms: [...matchedTerms],
 				...(matchedPhrases.size > 0 ? { matchedPhrases: [...matchedPhrases] } : {}),
 				...(prefixTerms.size > 0 ? { prefixTerms: [...prefixTerms] } : {}),
-				...(opts.fuzzyTag ? { fuzzy: true } : {})
+				...(opts.fuzzyTag ? { fuzzy: true } : {}),
+				...(usedBroad && !opts.fuzzyTag ? { broad: true } : {})
 			};
 		}
 
 		// ---- Unit 2: Single message covers ALL clauses ----
-		// Skip message scan if Title already scored at exact/prefix-title level?
-		// Keep scanning ONLY when title didn't cover all clauses, so title matches stay clean
-		// without unnecessary snippets (matching LiteChat's sidebar UX).
-		if (!titleCoversAll) {
+		if (!titleCoversAll && !filters.inTitle) {
 			let bestMsgScore = -1;
 			let bestMsg: IndexedMessage | null = null;
 			let bestMsgInfo: FieldMatchInfo | null = null;
-			let matchingMsgCount = 0;
+			const unit2Indices: number[] = [];
+			const unit2AllTerms = new Set<string>();
+			const unit2AllPrefix = new Set<string>();
+			const unit2AllPhrases = new Set<string>();
 
-			// Track per-message partial matches for Unit 3 (Title + Msg) and Unit 4 (Adjacent Q&A)
+			// Track per-message partial matches for Unit 3 (Title/Folder + Msg) and Unit 4 (Adjacent Q&A)
 			const msgPhraseFlags: boolean[][] = [];
 			const msgTermMatches: (ReturnType<typeof matchTermInField>[])[] = [];
 
 			for (let mIdx = 0; mIdx < entry.messages.length; mIdx++) {
 				const msg = entry.messages[mIdx];
+				const roleAllowed = !filters.from || msg.role === filters.from;
 
-				// Quick pre-check on unquoted terms using O(1) Map lookup
-				const tMatches = expandedTerms.map((et) => matchTermInField(et, msg.termFreqs, msg.folded));
-				const pFlags = compiledPhrases.map((cp) => {
-					// Skip regex if any required phrase token is absent from msg.termFreqs
-					const hasTokens = cp.clause.allowLastPrefix
-						? true
-						: cp.filterTokens.every((tok) => tok.isSymbol || msg.termFreqs.has(tok.raw));
-					return hasTokens && regexMatches(cp.regex, msg.folded);
-				});
+				const tMatches = roleAllowed
+					? expandedTerms.map((et) => matchTermInField(et, msg.termFreqs, msg.folded))
+					: expandedTerms.map(() => null);
+				const pFlags = roleAllowed
+					? compiledPhrases.map((cp) => {
+							const hasTokens = cp.clause.allowLastPrefix
+								? true
+								: cp.filterTokens.every((tok) => tok.isSymbol || msg.termFreqs.has(tok.raw));
+							return hasTokens && regexMatches(cp.regex, msg.folded);
+						})
+					: compiledPhrases.map(() => false);
 
 				msgPhraseFlags.push(pFlags);
 				msgTermMatches.push(tMatches);
 
+				if (!roleAllowed) continue;
 				const msgCoversAll = pFlags.every(Boolean) && tMatches.every((m) => m !== null);
 				if (!msgCoversAll) continue;
 
-				matchingMsgCount++;
+				unit2Indices.push(msg.index);
 				let bm25Sum = 0;
 				let qualSum = 0;
+				let usedBroad = false;
 				const matchedTerms = new Set<string>();
 				const prefixTerms = new Set<string>();
 				const matchedPhrases = new Set<string>();
@@ -1309,10 +1794,15 @@ function runSearchPass(opts: PassOptions): CandidateScore[] {
 
 				for (const cp of compiledPhrases) {
 					matchedPhrases.add(cp.clause.raw);
+					unit2AllPhrases.add(cp.clause.raw);
 					for (const tok of cp.clause.tokens) {
 						matchedTerms.add(tok.raw);
+						unit2AllTerms.add(tok.raw);
 						const isPref = cp.clause.allowLastPrefix && tok.allowPrefix;
-						if (isPref) prefixTerms.add(tok.raw);
+						if (isPref) {
+							prefixTerms.add(tok.raw);
+							unit2AllPrefix.add(tok.raw);
+						}
 						spanSpecs.push({ token: tok.raw, isPrefix: isPref });
 					}
 					qualSum += 1.0;
@@ -1321,8 +1811,9 @@ function runSearchPass(opts: PassOptions): CandidateScore[] {
 
 				for (let i = 0; i < expandedTerms.length; i++) {
 					const tm = tMatches[i]!;
-					matchedTerms.add(tm.matchedToken);
-					if (tm.isPrefix) prefixTerms.add(tm.matchedToken);
+					addTermMatchesToSet(tm, matchedTerms, prefixTerms);
+					addTermMatchesToSet(tm, unit2AllTerms, unit2AllPrefix);
+					if (tm.isBroad) usedBroad = true;
 					spanSpecs.push({ token: tm.matchedToken, isPrefix: tm.isPrefix });
 					qualSum += tm.quality;
 					bm25Sum += bm25TermScore(tm.tf, expandedTerms[i].idf, msg.tokenCount, avgMsgLen);
@@ -1330,7 +1821,10 @@ function runSearchPass(opts: PassOptions): CandidateScore[] {
 
 				const avgQual = qualSum / Math.max(totalClauseCount, 1);
 				const hasAutoPhrase = autoPhraseRe ? regexMatches(autoPhraseRe, msg.folded) : false;
-				if (hasAutoPhrase) matchedPhrases.add(autoPhraseRaw);
+				if (hasAutoPhrase) {
+					matchedPhrases.add(autoPhraseRaw);
+					unit2AllPhrases.add(autoPhraseRaw);
+				}
 
 				let base: number;
 				if (hasAutoPhrase || (compiledPhrases.length > 0 && expandedTerms.length === 0)) {
@@ -1346,46 +1840,78 @@ function runSearchPass(opts: PassOptions): CandidateScore[] {
 				if (bestMsg === null || msgScore >= bestMsgScore - 3) {
 					bestMsgScore = Math.max(bestMsgScore, msgScore);
 					bestMsg = msg;
-					bestMsgInfo = { matchedTerms, prefixTerms, matchedPhrases, bm25: bm25Sum, avgQuality: avgQual };
+					bestMsgInfo = {
+						matchedTerms,
+						prefixTerms,
+						matchedPhrases,
+						bm25: bm25Sum,
+						avgQuality: avgQual,
+						usedBroad
+					};
 				}
 			}
 
 			if (bestMsg && bestMsgInfo) {
+				const matchingMsgCount = unit2Indices.length;
 				const densityBonus = matchingMsgCount > 1 ? Math.min(25, Math.log2(matchingMsgCount) * 8) : 0;
 				const score = bestMsgScore + densityBonus + recency;
-				const termsArr = [...bestMsgInfo.matchedTerms];
-				const phrasesArr = [...bestMsgInfo.matchedPhrases];
-				const prefixArr = [...bestMsgInfo.prefixTerms];
+				const termsArr = [...unit2AllTerms];
+				const phrasesArr = [...unit2AllPhrases];
+				const prefixArr = [...unit2AllPrefix];
 				bestScore = score;
 				bestHit = {
 					id: entry.id,
 					title: entry.title,
 					updatedAt: entry.updatedAt,
 					folderId: entry.folderId,
-					folderPath: folderBreadcrumb(entry.folderId, folderById),
+					folderPath,
 					pinned: entry.pinned,
 					starred: entry.starred,
 					matchType: 'message',
 					messageIndex: bestMsg.index,
-					snippet: makeSnippet(bestMsg.text, termsArr, 120, {
-						phrases: phrasesArr,
-						prefixTerms: prefixArr
+					matchingMessageIndices: unit2Indices,
+					matchCount: matchingMsgCount,
+					snippet: makeSnippet(bestMsg.text, [...bestMsgInfo.matchedTerms], 120, {
+						phrases: [...bestMsgInfo.matchedPhrases],
+						prefixTerms: [...bestMsgInfo.prefixTerms]
 					}),
 					matchedTerms: termsArr,
 					...(phrasesArr.length > 0 ? { matchedPhrases: phrasesArr } : {}),
 					...(prefixArr.length > 0 ? { prefixTerms: prefixArr } : {}),
-					...(opts.fuzzyTag ? { fuzzy: true } : {})
+					...(opts.fuzzyTag ? { fuzzy: true } : {}),
+					...(bestMsgInfo.usedBroad && !opts.fuzzyTag ? { broad: true } : {})
 				};
 			}
 
-			// ---- Unit 3: Title + Single Message cover ALL clauses ----
-			const titleMatchedAny = titlePhraseHits.some(Boolean) || titleTermMatches.some((m) => m !== null);
-			if (!bestHit && titleMatchedAny) {
+			// Precompute folder phrase/term matches for Unit 3 & Unit 5 (when not restricted by `from:`)
+			const folderPhraseHits: boolean[] =
+				!filters.from && folderFolded
+					? compiledPhrases.map((cp) => regexMatches(cp.regex, folderFolded))
+					: compiledPhrases.map(() => false);
+			const folderTermMatches =
+				!filters.from && folderTermFreqs
+					? expandedTerms.map((et) => matchTermInField(et, folderTermFreqs, folderFolded))
+					: expandedTerms.map(() => null);
+
+			// ---- Unit 3: Title/Folder + Single Message cover ALL clauses ----
+			const headerPhraseHits = compiledPhrases.map((_, p) => titlePhraseHits[p] || folderPhraseHits[p]);
+			const headerTermMatches = expandedTerms.map((_, t) => {
+				const tm = titleTermMatches[t];
+				const fm = folderTermMatches[t];
+				if (tm && fm) return tm.quality >= fm.quality ? tm : fm;
+				return tm ?? fm;
+			});
+			const headerMatchedAny =
+				!filters.from && (headerPhraseHits.some(Boolean) || headerTermMatches.some((m) => m !== null));
+
+			if (!bestHit && headerMatchedAny) {
 				let bestTmScore = -1;
 				let bestTmMsg: IndexedMessage | null = null;
-				let bestTmTerms = new Set<string>();
-				let bestTmPrefix = new Set<string>();
-				let bestTmPhrases = new Set<string>();
+				let bestTmUsedBroad = false;
+				const unit3Indices: number[] = [];
+				const unit3AllTerms = new Set<string>();
+				const unit3AllPrefix = new Set<string>();
+				const unit3AllPhrases = new Set<string>();
 				let bestSnippetTerms = new Set<string>();
 
 				for (let mIdx = 0; mIdx < entry.messages.length; mIdx++) {
@@ -1394,7 +1920,7 @@ function runSearchPass(opts: PassOptions): CandidateScore[] {
 
 					let allCovered = true;
 					for (let p = 0; p < compiledPhrases.length; p++) {
-						if (!titlePhraseHits[p] && !pFlags[p]) {
+						if (!headerPhraseHits[p] && !pFlags[p]) {
 							allCovered = false;
 							break;
 						}
@@ -1402,50 +1928,47 @@ function runSearchPass(opts: PassOptions): CandidateScore[] {
 					if (!allCovered) continue;
 
 					for (let t = 0; t < expandedTerms.length; t++) {
-						if (!titleTermMatches[t] && !tMatches[t]) {
+						if (!headerTermMatches[t] && !tMatches[t]) {
 							allCovered = false;
 							break;
 						}
 					}
 					if (!allCovered) continue;
 
-					// Must actually contribute something from the message
 					const msgContributes = pFlags.some(Boolean) || tMatches.some((m) => m !== null);
 					if (!msgContributes) continue;
 
 					const msg = entry.messages[mIdx];
+					unit3Indices.push(msg.index);
 					let bm25Sum = 0;
 					let qualSum = 0;
-					const mTerms = new Set<string>();
-					const mPrefix = new Set<string>();
-					const mPhrases = new Set<string>();
+					let usedBroad = false;
 					const snippetTerms = new Set<string>();
 
 					for (let p = 0; p < compiledPhrases.length; p++) {
 						const cp = compiledPhrases[p];
-						mPhrases.add(cp.clause.raw);
+						unit3AllPhrases.add(cp.clause.raw);
 						for (const tok of cp.clause.tokens) {
-							mTerms.add(tok.raw);
+							unit3AllTerms.add(tok.raw);
 							if (pFlags[p]) snippetTerms.add(tok.raw);
-							if (cp.clause.allowLastPrefix && tok.allowPrefix) mPrefix.add(tok.raw);
+							if (cp.clause.allowLastPrefix && tok.allowPrefix) unit3AllPrefix.add(tok.raw);
 						}
 						qualSum += 1.0;
 						bm25Sum += 3;
 					}
 					for (let t = 0; t < expandedTerms.length; t++) {
-						const titleM = titleTermMatches[t];
+						const headM = headerTermMatches[t];
 						const msgM = tMatches[t];
-						const chosen =
-							titleM && msgM ? (titleM.quality >= msgM.quality ? titleM : msgM) : (titleM ?? msgM)!;
-						mTerms.add(chosen.matchedToken);
-						if (chosen.isPrefix) mPrefix.add(chosen.matchedToken);
+						const chosen = headM && msgM ? (headM.quality >= msgM.quality ? headM : msgM) : (headM ?? msgM)!;
+						addTermMatchesToSet(chosen, unit3AllTerms, unit3AllPrefix);
+						if (chosen.isBroad) usedBroad = true;
 						if (msgM) {
+							for (const tok of msgM.matchedTokens) snippetTerms.add(tok);
 							snippetTerms.add(msgM.matchedToken);
-							mTerms.add(msgM.matchedToken);
-							if (msgM.isPrefix) mPrefix.add(msgM.matchedToken);
+							addTermMatchesToSet(msgM, unit3AllTerms, unit3AllPrefix);
 							bm25Sum += bm25TermScore(msgM.tf, expandedTerms[t].idf, msg.tokenCount, avgMsgLen);
-						} else if (titleM) {
-							bm25Sum += bm25TermScore(titleM.tf, expandedTerms[t].idf, entry.titleTokenCount, 5);
+						} else if (headM) {
+							bm25Sum += bm25TermScore(headM.tf, expandedTerms[t].idf, entry.titleTokenCount, 5);
 						}
 						qualSum += chosen.quality;
 					}
@@ -1455,28 +1978,28 @@ function runSearchPass(opts: PassOptions): CandidateScore[] {
 					if (bestTmMsg === null || score >= bestTmScore - 2) {
 						bestTmScore = Math.max(bestTmScore, score);
 						bestTmMsg = msg;
-						bestTmTerms = mTerms;
-						bestTmPrefix = mPrefix;
-						bestTmPhrases = mPhrases;
+						bestTmUsedBroad = usedBroad;
 						bestSnippetTerms = snippetTerms;
 					}
 				}
 
 				if (bestTmMsg) {
-					const termsArr = [...bestTmTerms];
-					const phrasesArr = [...bestTmPhrases];
-					const prefixArr = [...bestTmPrefix];
+					const termsArr = [...unit3AllTerms];
+					const phrasesArr = [...unit3AllPhrases];
+					const prefixArr = [...unit3AllPrefix];
 					bestScore = bestTmScore;
 					bestHit = {
 						id: entry.id,
 						title: entry.title,
 						updatedAt: entry.updatedAt,
 						folderId: entry.folderId,
-						folderPath: folderBreadcrumb(entry.folderId, folderById),
+						folderPath,
 						pinned: entry.pinned,
 						starred: entry.starred,
 						matchType: 'message',
 						messageIndex: bestTmMsg.index,
+						matchingMessageIndices: unit3Indices,
+						matchCount: unit3Indices.length,
 						snippet: makeSnippet(bestTmMsg.text, [...bestSnippetTerms], 120, {
 							phrases: phrasesArr,
 							prefixTerms: prefixArr
@@ -1484,18 +2007,21 @@ function runSearchPass(opts: PassOptions): CandidateScore[] {
 						matchedTerms: termsArr,
 						...(phrasesArr.length > 0 ? { matchedPhrases: phrasesArr } : {}),
 						...(prefixArr.length > 0 ? { prefixTerms: prefixArr } : {}),
-						...(opts.fuzzyTag ? { fuzzy: true } : {})
+						...(opts.fuzzyTag ? { fuzzy: true } : {}),
+						...(bestTmUsedBroad && !opts.fuzzyTag ? { broad: true } : {})
 					};
 				}
 			}
 
 			// ---- Unit 4: Adjacent Q&A Pair (user + immediate assistant reply) ----
-			if (!bestHit && totalClauseCount >= 2) {
+			if (!bestHit && !filters.from && totalClauseCount >= 2) {
 				let bestPairScore = -1;
 				let bestPairMsg: IndexedMessage | null = null;
-				let bestPairTerms = new Set<string>();
-				let bestPairPrefix = new Set<string>();
-				let bestPairPhrases = new Set<string>();
+				let bestPairUsedBroad = false;
+				const unit4Indices = new Set<number>();
+				const unit4AllTerms = new Set<string>();
+				const unit4AllPrefix = new Set<string>();
+				const unit4AllPhrases = new Set<string>();
 				let bestPairSnippetTerms = new Set<string>();
 
 				for (let k = 0; k + 1 < entry.messages.length; k++) {
@@ -1532,20 +2058,18 @@ function runSearchPass(opts: PassOptions): CandidateScore[] {
 					let uIdf = 0;
 					let aIdf = 0;
 					let qualSum = 0;
-					const mTerms = new Set<string>();
-					const mPrefix = new Set<string>();
-					const mPhrases = new Set<string>();
+					let usedBroad = false;
 					const uSnipTerms = new Set<string>();
 					const aSnipTerms = new Set<string>();
 
 					for (let p = 0; p < compiledPhrases.length; p++) {
 						const cp = compiledPhrases[p];
-						mPhrases.add(cp.clause.raw);
+						unit4AllPhrases.add(cp.clause.raw);
 						for (const tok of cp.clause.tokens) {
-							mTerms.add(tok.raw);
+							unit4AllTerms.add(tok.raw);
 							if (uPhrases[p]) uSnipTerms.add(tok.raw);
 							if (aPhrases[p]) aSnipTerms.add(tok.raw);
-							if (cp.clause.allowLastPrefix && tok.allowPrefix) mPrefix.add(tok.raw);
+							if (cp.clause.allowLastPrefix && tok.allowPrefix) unit4AllPrefix.add(tok.raw);
 						}
 						if (uPhrases[p]) {
 							bm25User += 3;
@@ -1564,20 +2088,20 @@ function runSearchPass(opts: PassOptions): CandidateScore[] {
 						const um = uTerms[t];
 						const am = aTerms[t];
 						const chosen = um && am ? (um.quality >= am.quality ? um : am) : (um ?? am)!;
-						mTerms.add(chosen.matchedToken);
-						if (chosen.isPrefix) mPrefix.add(chosen.matchedToken);
+						addTermMatchesToSet(chosen, unit4AllTerms, unit4AllPrefix);
+						if (chosen.isBroad) usedBroad = true;
 						if (um) {
+							for (const tok of um.matchedTokens) uSnipTerms.add(tok);
 							uSnipTerms.add(um.matchedToken);
-							mTerms.add(um.matchedToken);
-							if (um.isPrefix) mPrefix.add(um.matchedToken);
+							addTermMatchesToSet(um, unit4AllTerms, unit4AllPrefix);
 							bm25User += bm25TermScore(um.tf, expandedTerms[t].idf, uMsg.tokenCount, avgMsgLen);
 							uClauseCount++;
 							uIdf += expandedTerms[t].idf;
 						}
 						if (am) {
+							for (const tok of am.matchedTokens) aSnipTerms.add(tok);
 							aSnipTerms.add(am.matchedToken);
-							mTerms.add(am.matchedToken);
-							if (am.isPrefix) mPrefix.add(am.matchedToken);
+							addTermMatchesToSet(am, unit4AllTerms, unit4AllPrefix);
 							bm25Asst += bm25TermScore(am.tf, expandedTerms[t].idf, aMsg.tokenCount, avgMsgLen);
 							aClauseCount++;
 							aIdf += expandedTerms[t].idf;
@@ -1591,32 +2115,34 @@ function runSearchPass(opts: PassOptions): CandidateScore[] {
 						aClauseCount !== uClauseCount ? aClauseCount > uClauseCount : aIdf >= uIdf - 1e-6;
 					const targetMsg = pickAsst ? aMsg : uMsg;
 					const snipTerms = pickAsst ? aSnipTerms : uSnipTerms;
+					unit4Indices.add(targetMsg.index);
 
 					if (bestPairMsg === null || score >= bestPairScore - 2) {
 						bestPairScore = Math.max(bestPairScore, score);
 						bestPairMsg = targetMsg;
-						bestPairTerms = mTerms;
-						bestPairPrefix = mPrefix;
-						bestPairPhrases = mPhrases;
+						bestPairUsedBroad = usedBroad;
 						bestPairSnippetTerms = snipTerms;
 					}
 				}
 
 				if (bestPairMsg) {
-					const termsArr = [...bestPairTerms];
-					const phrasesArr = [...bestPairPhrases];
-					const prefixArr = [...bestPairPrefix];
+					const sortedIndices = [...unit4Indices].sort((a, b) => a - b);
+					const termsArr = [...unit4AllTerms];
+					const phrasesArr = [...unit4AllPhrases];
+					const prefixArr = [...unit4AllPrefix];
 					bestScore = bestPairScore;
 					bestHit = {
 						id: entry.id,
 						title: entry.title,
 						updatedAt: entry.updatedAt,
 						folderId: entry.folderId,
-						folderPath: folderBreadcrumb(entry.folderId, folderById),
+						folderPath,
 						pinned: entry.pinned,
 						starred: entry.starred,
 						matchType: 'message',
 						messageIndex: bestPairMsg.index,
+						matchingMessageIndices: sortedIndices,
+						matchCount: sortedIndices.length,
 						snippet: makeSnippet(bestPairMsg.text, [...bestPairSnippetTerms], 120, {
 							phrases: phrasesArr,
 							prefixTerms: prefixArr
@@ -1624,7 +2150,77 @@ function runSearchPass(opts: PassOptions): CandidateScore[] {
 						matchedTerms: termsArr,
 						...(phrasesArr.length > 0 ? { matchedPhrases: phrasesArr } : {}),
 						...(prefixArr.length > 0 ? { prefixTerms: prefixArr } : {}),
-						...(opts.fuzzyTag ? { fuzzy: true } : {})
+						...(opts.fuzzyTag ? { fuzzy: true } : {}),
+						...(bestPairUsedBroad && !opts.fuzzyTag ? { broad: true } : {})
+					};
+				}
+			}
+
+			// ---- Unit 5: Attachment filenames & Folder breadcrumb metadata match ----
+			if (!bestHit && !filters.from) {
+				const attJoinedFolded = entry.attachmentFolded.join(' ');
+				const attPhraseHits =
+					entry.attachmentNames.length > 0
+						? compiledPhrases.map((cp) => regexMatches(cp.regex, attJoinedFolded))
+						: compiledPhrases.map(() => false);
+				const attTermMatches =
+					entry.attachmentNames.length > 0
+						? expandedTerms.map((et) => matchTermInField(et, entry.attachmentTermFreqs, attJoinedFolded))
+						: expandedTerms.map(() => null);
+
+				const metaCoversAll =
+					compiledPhrases.every((_, p) => headerPhraseHits[p] || attPhraseHits[p]) &&
+					expandedTerms.every((_, t) => headerTermMatches[t] !== null || attTermMatches[t] !== null);
+
+				if (metaCoversAll) {
+					const matchedTerms = new Set<string>();
+					const prefixTerms = new Set<string>();
+					const matchedPhrases = new Set<string>();
+					let qualSum = 0;
+					let usedBroad = false;
+					const attContributed = attPhraseHits.some(Boolean) || attTermMatches.some((m) => m !== null);
+
+					for (const cp of compiledPhrases) {
+						matchedPhrases.add(cp.clause.raw);
+						for (const tok of cp.clause.tokens) {
+							matchedTerms.add(tok.raw);
+							if (cp.clause.allowLastPrefix && tok.allowPrefix) prefixTerms.add(tok.raw);
+						}
+						qualSum += 1.0;
+					}
+					for (let t = 0; t < expandedTerms.length; t++) {
+						const am = attTermMatches[t];
+						const hm = headerTermMatches[t];
+						const chosen = am && hm ? (am.quality >= hm.quality ? am : hm) : (am ?? hm)!;
+						addTermMatchesToSet(chosen, matchedTerms, prefixTerms);
+						if (am) addTermMatchesToSet(am, matchedTerms, prefixTerms);
+						if (hm) addTermMatchesToSet(hm, matchedTerms, prefixTerms);
+						if (chosen.isBroad) usedBroad = true;
+						qualSum += chosen.quality;
+					}
+
+					const avgQual = qualSum / Math.max(totalClauseCount, 1);
+					const base = attContributed ? 540 : 440;
+					const matchedAttachment = attContributed
+						? findMatchingAttachmentName(entry, compiledPhrases, expandedTerms, filters.has)
+						: undefined;
+
+					bestScore = base * avgQual + recency;
+					bestHit = {
+						id: entry.id,
+						title: entry.title,
+						updatedAt: entry.updatedAt,
+						folderId: entry.folderId,
+						folderPath,
+						pinned: entry.pinned,
+						starred: entry.starred,
+						matchType: 'title',
+						...(matchedAttachment ? { matchedAttachment } : {}),
+						matchedTerms: [...matchedTerms],
+						...(matchedPhrases.size > 0 ? { matchedPhrases: [...matchedPhrases] } : {}),
+						...(prefixTerms.size > 0 ? { prefixTerms: [...prefixTerms] } : {}),
+						...(opts.fuzzyTag ? { fuzzy: true } : {}),
+						...(usedBroad && !opts.fuzzyTag ? { broad: true } : {})
 					};
 				}
 			}
@@ -1645,7 +2241,7 @@ function runSearchPass(opts: PassOptions): CandidateScore[] {
  */
 function runContiguousPhrasePrefixPass(
 	autoPhraseTokens: QueryToken[],
-	starred: boolean,
+	filters: SearchFilters,
 	folderById: Map<string, Folder>,
 	nowMs: number,
 	excludeIds: Set<string>
@@ -1668,8 +2264,10 @@ function runContiguousPhrasePrefixPass(
 		phrases: [phraseClause],
 		terms: [],
 		autoPhraseTokens: [],
-		starred,
+		filters,
 		allowPlural: false,
+		allowInflection: false,
+		allowCompound: false,
 		allowLastPrefix: true,
 		allowFuzzy: false,
 		fuzzyTag: false,
@@ -1687,32 +2285,83 @@ function runContiguousPhrasePrefixPass(
 }
 
 // ---------------------------------------------------------------------------
-// Public Search Entry Point (4-Stage Progressive Pipeline)
+// Public Search Entry Point (4-Stage Progressive Pipeline + Filter Operators)
 // ---------------------------------------------------------------------------
 
 export async function searchConversations(opts: {
 	query: string;
 	starred?: boolean;
+	folder?: string;
+	has?: HasFilter;
+	from?: FromFilter;
+	inTitle?: boolean;
 	limit?: number;
 }): Promise<SearchHit[]> {
-	const parsed = parseQuery(opts.query);
-	if (parsed.phrases.length === 0 && parsed.terms.length === 0) return [];
+	const extracted = extractSearchFilters(opts.query);
+	const filters: SearchFilters = {
+		folder: extracted.filters.folder ?? opts.folder,
+		has: extracted.filters.has ?? opts.has,
+		from: extracted.filters.from ?? opts.from,
+		inTitle: Boolean(extracted.filters.inTitle || opts.inTitle) || undefined,
+		starred: Boolean(opts.starred || extracted.filters.starred) || undefined
+	};
+	const hasExplicitOperator = Boolean(
+		filters.folder || filters.has || filters.from || filters.inTitle || extracted.filters.starred
+	);
+
+	const parsed = parseQuery(extracted.textQuery);
+	const hasTextQuery = parsed.phrases.length > 0 || parsed.terms.length > 0;
+	if (!hasTextQuery && !hasExplicitOperator) return [];
 
 	await syncCache();
 	const folderById = await getFolderMap();
-	const starred = Boolean(opts.starred);
+	const limit = Math.min(Math.max(Math.floor(opts.limit ?? 50), 1), 100);
+
+	// Filter-only mode (e.g. `has:file`, `folder:Work`, `from:assistant` with no text terms)
+	if (!hasTextQuery) {
+		const hits: SearchHit[] = [];
+		for (const entry of cache.values()) {
+			if (!matchesConvFilters(entry, filters, folderById)) continue;
+			if (filters.from && !entry.messages.some((m) => m.role === filters.from)) continue;
+			const matchedAttachment = filters.has
+				? findMatchingAttachmentName(entry, [], [], filters.has)
+				: undefined;
+			hits.push({
+				id: entry.id,
+				title: entry.title,
+				updatedAt: entry.updatedAt,
+				folderId: entry.folderId,
+				folderPath: folderBreadcrumb(entry.folderId, folderById),
+				pinned: entry.pinned,
+				starred: entry.starred,
+				matchType: 'title',
+				...(matchedAttachment ? { matchedAttachment } : {}),
+				matchedTerms: []
+			});
+		}
+		hits.sort(
+			(a, b) =>
+				Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) ||
+				b.updatedAt - a.updatedAt ||
+				a.id.localeCompare(b.id)
+		);
+		return hits.slice(0, limit);
+	}
+
 	const nowMs = Date.now();
 	const isSingleUnquotedWord = parsed.phrases.length === 0 && parsed.terms.length === 1;
 	const hasTrailingPrefix = parsed.terms.some((t) => t.allowPrefix);
 
-	// Stage 1: Sharp exact + safe plural pass
+	// Stage 1: Exact + safe plural + camelCase + safe inflection + compound suffix (ranked lower)
 	// (Single-word queries also include word-start prefix right away for live autocomplete.)
 	let scored = runSearchPass({
 		phrases: parsed.phrases,
 		terms: parsed.terms,
 		autoPhraseTokens: parsed.autoPhraseTokens,
-		starred,
+		filters,
 		allowPlural: true,
+		allowInflection: true,
+		allowCompound: true,
 		allowLastPrefix: isSingleUnquotedWord && hasTrailingPrefix,
 		allowFuzzy: false,
 		fuzzyTag: false,
@@ -1726,7 +2375,7 @@ export async function searchConversations(opts: {
 		const seen = new Set(scored.map((s) => s.hit.id));
 		const phrasePrefixHits = runContiguousPhrasePrefixPass(
 			parsed.autoPhraseTokens,
-			starred,
+			filters,
 			folderById,
 			nowMs,
 			seen
@@ -1743,8 +2392,10 @@ export async function searchConversations(opts: {
 			phrases: parsed.phrases,
 			terms: parsed.terms,
 			autoPhraseTokens: parsed.autoPhraseTokens,
-			starred,
+			filters,
 			allowPlural: true,
+			allowInflection: true,
+			allowCompound: true,
 			allowLastPrefix: true,
 			allowFuzzy: false,
 			fuzzyTag: false,
@@ -1766,8 +2417,10 @@ export async function searchConversations(opts: {
 				phrases: [],
 				terms: [joined],
 				autoPhraseTokens: [],
-				starred,
+				filters,
 				allowPlural: true,
+				allowInflection: true,
+				allowCompound: true,
 				allowLastPrefix: joined.allowPrefix,
 				allowFuzzy: false,
 				fuzzyTag: false,
@@ -1790,8 +2443,10 @@ export async function searchConversations(opts: {
 					phrases: [],
 					terms: splitTerms,
 					autoPhraseTokens: splitTerms,
-					starred,
+					filters,
 					allowPlural: true,
+					allowInflection: true,
+					allowCompound: true,
 					allowLastPrefix: false,
 					allowFuzzy: false,
 					fuzzyTag: false,
@@ -1803,15 +2458,15 @@ export async function searchConversations(opts: {
 	}
 
 	// 3b. Typo-tolerant Damerau-Levenshtein rescue on unquoted words (closed quoted phrases stay strict!)
-	// First try expanding ONLY terms that have no exact/plural match (so `svlete runes` finds
-	// `svelte runes` without dragging in `svelte rules`); if still empty, allow fuzzy on all terms >= 4 chars.
 	if (scored.length === 0 && parsed.terms.some((t) => !t.isSymbol && t.raw.length >= 4)) {
 		scored = runSearchPass({
 			phrases: parsed.phrases,
 			terms: parsed.terms,
 			autoPhraseTokens: parsed.autoPhraseTokens,
-			starred,
+			filters,
 			allowPlural: true,
+			allowInflection: true,
+			allowCompound: true,
 			allowLastPrefix: hasTrailingPrefix,
 			allowFuzzy: true,
 			fuzzyOnlyIfMissing: true,
@@ -1824,8 +2479,10 @@ export async function searchConversations(opts: {
 				phrases: parsed.phrases,
 				terms: parsed.terms,
 				autoPhraseTokens: parsed.autoPhraseTokens,
-				starred,
+				filters,
 				allowPlural: true,
+				allowInflection: true,
+				allowCompound: true,
 				allowLastPrefix: hasTrailingPrefix,
 				allowFuzzy: true,
 				fuzzyOnlyIfMissing: false,
@@ -1846,8 +2503,10 @@ export async function searchConversations(opts: {
 				phrases: parsed.phrases,
 				terms: contentTerms,
 				autoPhraseTokens: contentAutoPhrase,
-				starred,
+				filters,
 				allowPlural: true,
+				allowInflection: true,
+				allowCompound: true,
 				allowLastPrefix: hasTrailingPrefix,
 				allowFuzzy: false,
 				fuzzyTag: true,
@@ -1860,8 +2519,10 @@ export async function searchConversations(opts: {
 					phrases: parsed.phrases,
 					terms: contentTerms,
 					autoPhraseTokens: contentAutoPhrase,
-					starred,
+					filters,
 					allowPlural: true,
+					allowInflection: true,
+					allowCompound: true,
 					allowLastPrefix: hasTrailingPrefix,
 					allowFuzzy: true,
 					fuzzyTag: true,
@@ -1874,8 +2535,10 @@ export async function searchConversations(opts: {
 
 	scored.sort(
 		(a, b) =>
-			b.score - a.score || b.hit.updatedAt - a.hit.updatedAt || a.hit.id.localeCompare(b.hit.id)
+			Number(Boolean(a.hit.broad)) - Number(Boolean(b.hit.broad)) ||
+			b.score - a.score ||
+			b.hit.updatedAt - a.hit.updatedAt ||
+			a.hit.id.localeCompare(b.hit.id)
 	);
-	const limit = Math.min(Math.max(Math.floor(opts.limit ?? 50), 1), 100);
 	return scored.slice(0, limit).map((s) => s.hit);
 }

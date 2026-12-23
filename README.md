@@ -8,7 +8,7 @@
 
 <!-- Keep the version badge in sync with package.json on release -->
 
-[![Version](https://img.shields.io/badge/version-0.5.2-007fff)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.5.3-007fff)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f)](LICENSE)
 ![Svelte 5](https://img.shields.io/badge/Svelte-5-ff3e00?logo=svelte&logoColor=white)
 ![Node ≥20.19](https://img.shields.io/badge/Node-%E2%89%A520.19-339933?logo=nodedotjs&logoColor=white)
